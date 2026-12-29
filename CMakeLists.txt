@@ -22,6 +22,8 @@ set(SOURCES
     src/Config.cpp
     src/Theme.h
     src/Theme.cpp
+    src/WindowsUI.h
+    src/WindowsUI.cpp
     src/Metrics.h
     src/GpuUsage.h
     src/NetworkRate.h
@@ -60,6 +62,7 @@ target_include_directories(TaskbarMonitor PRIVATE src)
 target_link_libraries(TaskbarMonitor PRIVATE
     iphlpapi
     gdi32
+    gdiplus
     dwmapi
     pdh
     psapi
@@ -116,9 +119,8 @@ if (BUILD_TESTING)
         target_compile_options(TaskbarStartupTest PRIVATE -UNDEBUG)
     endif()
     add_test(NAME TaskbarStartupTest COMMAND TaskbarStartupTest)
-    add_executable(MetricsTest tests/MetricsTest.cpp src/HardwareSensors.cpp src/SensorResources.rc src/SettingsWindow.cpp src/StartupDialog.cpp src/Theme.cpp src/Elevation.cpp)
+    add_executable(MetricsTest tests/MetricsTest.cpp src/HardwareSensors.cpp src/TaskbarMonitor.rc src/SettingsWindow.cpp src/StartupDialog.cpp src/License.cpp src/Theme.cpp src/WindowsUI.cpp src/Renderer.cpp src/Elevation.cpp)
     add_dependencies(MetricsTest SensorBundle)
-    set_property(SOURCE src/SensorResources.rc APPEND PROPERTY OBJECT_DEPENDS "${SENSOR_DIRECTORY}/EmbeddedSensors.rc")
     target_include_directories(MetricsTest PRIVATE src)
     get_target_property(TASKBAR_MONITOR_LIBRARIES TaskbarMonitor LINK_LIBRARIES)
     target_link_libraries(MetricsTest PRIVATE ${TASKBAR_MONITOR_LIBRARIES})
@@ -128,7 +130,7 @@ if (BUILD_TESTING)
         target_compile_options(MetricsTest PRIVATE -UNDEBUG)
     endif()
     add_test(NAME MetricsTest COMMAND MetricsTest)
-    add_executable(ElevationTest tests/ElevationTest.cpp)
+    add_executable(ElevationTest tests/ElevationTest.cpp src/WindowsUI.cpp)
     target_include_directories(ElevationTest PRIVATE src)
     target_link_libraries(ElevationTest PRIVATE ${TASKBAR_MONITOR_LIBRARIES})
     if (MSVC)

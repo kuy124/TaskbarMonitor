@@ -1,12 +1,15 @@
 #include "SettingsWindow.h"
+#include "StartupDialog.h"
 #include "Config.h"
 #include "Theme.h"
 #include "Metrics.h"
 #include "TemperatureEstimate.h"
 #include "Elevation.h"
 #include <algorithm>
+#include <iterator>
 #include "TaskbarSync.h"
 #include "Resource.h"
+#include "WindowsUI.h"
 
 // Tab Button IDs
 #define IDC_TAB_BTN_BASE    1200
@@ -54,127 +57,234 @@ static AutostartStatus s_autostartStatusAtOpen = AUTOSTART_UNAVAILABLE;
 static bool s_autostartCheckboxDirty = false;
 static bool s_sensorCheckPending = false;
 
-static bool s_isDarkMode = true;
-static COLORREF s_colWindowBg      = RGB(30, 32, 35);
-static COLORREF s_colCardBg        = RGB(39, 42, 46);
-static COLORREF s_colControlBg     = RGB(48, 52, 57);
-static COLORREF s_colBorder        = RGB(65, 70, 76);
-static COLORREF s_colTextPrimary   = RGB(255, 255, 255);
-static COLORREF s_colTextSecondary = RGB(178, 183, 189);
-static COLORREF s_colAccent        = RGB(115, 215, 255);
-static UINT s_dpi = 96;
-
 static COLORREF s_colLabel, s_colValue, s_colNetUp, s_colNetDown, s_colDivider, s_colBg;
+static HICON s_logo = nullptr;
+static ui::Style style;
+static int Px(int value) { return style.px(value); }
+// On a short work area, reduce vertical gaps before reducing type or hit targets.
+static int pageHeight;
+static int Y(int value) { return MulDiv(value, pageHeight, 560); }
 
-static HFONT hFontTitle = NULL, hFontBody = NULL, hFontBtn = NULL, hFontTab = NULL;
-static HBRUSH hBgBrush = NULL, hCardBrush = NULL, hControlBrush = NULL;
-static HPEN hCardBorderPen = NULL;
+struct Page { const wchar_t *title, *icon, *description; };
+static const Page pages[] = {
+    {L"Metrics", L"\xe9d2", L"Choose which readings appear on the taskbar."},
+    {L"Position", L"\xe7c2", L"Choose where the monitor sits and how far apart the readings are."},
+    {L"Text", L"\xe8d2", L"Choose a font for taskbar labels and values."},
+    {L"Colors", L"\xe790", L"Choose a color scheme for the taskbar monitor."},
+    {L"System", L"\xe713", L"Manage startup, updates, and how the monitor responds to clicks."},
+    {L"Temperatures", L"\xe9ca", L"Check the sensors that measure CPU and GPU temperatures."}
+};
+struct Reading { int id; const wchar_t* name; };
+static const Reading readings[] = {
+    {IDC_CHK_NET, L"Network speed"}, {IDC_CHK_CPU, L"CPU usage"}, {IDC_CHK_GPU, L"GPU usage"},
+    {IDC_CHK_RAM, L"Memory"}, {IDC_CHK_BATTERY, L"Battery"}, {IDC_CHK_CPUTEMP, L"CPU temperature"},
+    {IDC_CHK_GPUTEMP, L"GPU temperature"}, {IDC_CHK_DISK, L"Disk activity and free space"}, {IDC_CHK_UPTIME, L"Uptime"}
+};
+struct Row {
+    int page, top, label, id;
+    const wchar_t *name, *icon;
+    int width; // A switch uses the entire row.
+};
+static const Row rows[] = {
+    {0, 314, IDC_LBL_DRIVE, IDC_COMBO_DRIVE, L"Drive", L"\xeda2", 196},
+    {0, 378, IDC_LBL_NETUNIT, IDC_COMBO_NETUNIT, L"Network units", L"\xe968", 196},
+    {1, 96, IDC_LBL_ALIGN, IDC_COMBO_ALIGN, L"Taskbar position", L"\xe7fb", 208},
+    {1, 160, IDC_LBL_OFFSETX, IDC_EDIT_OFFSETX, L"Horizontal offset (px)", L"\xe746", 112},
+    {1, 224, IDC_LBL_OFFSETY, IDC_EDIT_OFFSETY, L"Vertical nudge (px)", L"\xe745", 112},
+    {1, 288, IDC_LBL_SPACING, IDC_EDIT_SPACING, L"Reading gap (px)", L"\xed5e", 112},
+    {1, 352, 0, IDC_CHK_DIVIDERS, L"Show dividers between readings", L"\xe8ab", 0},
+    {2, 96, IDC_LBL_FONT, IDC_COMBO_FONT, L"Font", L"\xe8d2", 260},
+    {2, 160, IDC_LBL_FONTSIZE, IDC_EDIT_FONTSIZE, L"Size (pt)", L"\xe8e9", 112},
+    {2, 224, IDC_LBL_FONTWEIGHT, IDC_COMBO_FONTWEIGHT, L"Weight", L"\xe8dd", 196},
+    {3, 96, IDC_LBL_THEME, IDC_COMBO_THEME, L"Monitor palette", L"\xe790", 196},
+    {3, 160, 0, IDC_CHK_TRANS_BG, L"Transparent taskbar background", L"\xe81e", 0},
+    {3, 224, 0, IDC_CHK_AUTOCONTRAST, L"Adjust text contrast automatically", L"\xe793", 0},
+    {4, 96, IDC_LBL_RATE, IDC_EDIT_RATE, L"Refresh interval (ms)", L"\xe823", 112},
+    {4, 160, IDC_LBL_SETTINGSTHEME, IDC_COMBO_SETTINGSTHEME, L"Settings theme", L"\xe706", 196},
+    {4, 224, 0, IDC_CHK_AUTOSTART, L"Start with Windows", L"\xe7e8", 0},
+    {4, 308, 0, IDC_CHK_CLICKTHROUGH, L"Let clicks pass through to the taskbar", L"\xe962", 0},
+    {4, 372, 0, IDC_CHK_AUTOUPDATE, L"Check for updates automatically", L"\xe72c", 0},
+    {5, 314, 0, IDC_CHK_HARDWARE_SENSORS, L"Use built-in hardware sensors", L"\xe9d9", 0}
+};
+static const wchar_t* swatches[] = {L"Labels", L"Values", L"Upload", L"Download", L"Dividers", L"Background"};
+static const COLORREF* swatchColors[] = {&s_colLabel, &s_colValue, &s_colNetUp, &s_colNetDown, &s_colDivider, &s_colBg};
 
-static int Px(int value) { return MulDiv(value, s_dpi, 96); }
-
-static void SetSettingsFonts(HWND hWnd) {
-    if (hFontTitle) DeleteObject(hFontTitle);
-    if (hFontBody) DeleteObject(hFontBody);
-    if (hFontBtn) DeleteObject(hFontBtn);
-    if (hFontTab) DeleteObject(hFontTab);
-    hFontTitle = CreateFontW(-Px(24), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    hFontBody = CreateFontW(-Px(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    hFontBtn = CreateFontW(-Px(14), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    hFontTab = CreateFontW(-Px(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    EnumChildWindows(hWnd, [](HWND child, LPARAM font) -> BOOL {
-        SendMessageW(child, WM_SETFONT, font, TRUE);
-        return TRUE;
-    }, (LPARAM)hFontBody);
-    SendMessageW(GetDlgItem(hWnd, IDC_PAGE_TITLE), WM_SETFONT, (WPARAM)hFontTitle, TRUE);
+static bool IsNumberField(int id) {
+    return id == IDC_EDIT_OFFSETX || id == IDC_EDIT_OFFSETY || id == IDC_EDIT_SPACING ||
+           id == IDC_EDIT_FONTSIZE || id == IDC_EDIT_RATE;
 }
 
-struct ControlPosition { int id, x, y, width, height; };
-
-static void LayoutSettingsControls(HWND hWnd) {
-    static const ControlPosition positions[] = {
-        { IDC_PAGE_TITLE, 214, 25, 500, 36 },
-        { IDC_PAGE_DESCRIPTION, 214, 64, 510, 23 },
-        { IDC_TAB_0, 14, 110, 152, 42 }, { IDC_TAB_1, 14, 156, 152, 42 },
-        { IDC_TAB_2, 14, 202, 152, 42 }, { IDC_TAB_3, 14, 248, 152, 42 },
-        { IDC_TAB_4, 14, 294, 152, 42 },
-        { IDC_TAB_5, 14, 342, 152, 42 },
-
-        { IDC_CHK_NET, 216, 144, 214, 25 }, { IDC_CHK_CPU, 216, 179, 214, 25 },
-        { IDC_CHK_GPU, 216, 214, 214, 25 }, { IDC_CHK_RAM, 216, 249, 214, 25 },
-        { IDC_CHK_BATTERY, 216, 284, 214, 25 },
-        { IDC_CHK_CPUTEMP, 468, 144, 246, 25 }, { IDC_CHK_GPUTEMP, 468, 179, 246, 25 },
-        { IDC_CHK_DISK, 468, 214, 246, 25 }, { IDC_CHK_UPTIME, 468, 249, 246, 25 },
-        { IDC_LBL_DRIVE, 216, 350, 216, 23 }, { IDC_COMBO_DRIVE, 216, 377, 216, 180 },
-        { IDC_LBL_NETUNIT, 468, 350, 246, 23 }, { IDC_COMBO_NETUNIT, 468, 377, 246, 180 },
-        { IDC_LBL_METRIC_NOTE, 216, 437, 500, 26 },
-
-        { IDC_LBL_ALIGN, 216, 145, 265, 23 }, { IDC_COMBO_ALIGN, 216, 174, 300, 180 },
-        { IDC_LBL_OFFSETX, 216, 241, 145, 23 }, { IDC_EDIT_OFFSETX, 216, 269, 145, 29 },
-        { IDC_LBL_OFFSETY, 391, 241, 145, 23 }, { IDC_EDIT_OFFSETY, 391, 269, 145, 29 },
-        { IDC_LBL_SPACING, 566, 241, 145, 23 }, { IDC_EDIT_SPACING, 566, 269, 145, 29 },
-        { IDC_CHK_DIVIDERS, 216, 349, 450, 26 },
-        { IDC_LBL_LAYOUT_NOTE, 216, 404, 500, 26 },
-
-        { IDC_LBL_FONT, 216, 145, 340, 23 }, { IDC_COMBO_FONT, 216, 173, 340, 200 },
-        { IDC_LBL_FONTSIZE, 216, 248, 195, 23 }, { IDC_EDIT_FONTSIZE, 216, 277, 145, 29 },
-        { IDC_LBL_FONTWEIGHT, 406, 248, 195, 23 }, { IDC_COMBO_FONTWEIGHT, 406, 277, 210, 160 },
-        { IDC_LBL_TYPE_NOTE, 216, 337, 500, 26 },
-
-        { IDC_LBL_THEME, 216, 140, 340, 23 }, { IDC_COMBO_THEME, 216, 167, 340, 180 },
-        { IDC_CHK_TRANS_BG, 216, 217, 500, 26 }, { IDC_CHK_AUTOCONTRAST, 216, 248, 500, 26 },
-        { IDC_LBL_COLOR_NOTE, 216, 282, 500, 22 },
-        { IDC_BTN_COL_LABEL, 216, 311, 220, 37 }, { IDC_BTN_COL_VALUE, 468, 311, 220, 37 },
-        { IDC_BTN_COL_UP, 216, 356, 220, 37 }, { IDC_BTN_COL_DOWN, 468, 356, 220, 37 },
-        { IDC_BTN_COL_DIV, 216, 401, 220, 37 }, { IDC_BTN_COL_BG, 468, 401, 220, 37 },
-
-        { IDC_LBL_RATE, 216, 143, 220, 23 }, { IDC_EDIT_RATE, 216, 172, 170, 29 },
-        { IDC_LBL_SETTINGSTHEME, 468, 143, 246, 23 },
-        { IDC_COMBO_SETTINGSTHEME, 468, 172, 246, 180 },
-        { IDC_CHK_AUTOSTART, 216, 237, 490, 26 }, { IDC_LBL_AUTOSTART_STATUS, 216, 269, 500, 23 },
-        { IDC_CHK_CLICKTHROUGH, 216, 330, 490, 26 },
-        { IDC_CHK_AUTOUPDATE, 216, 383, 490, 26 },
-
-        { IDC_LBL_SENSOR_NOTE, 216, 116, 500, 26 },
-        { IDC_BTN_SENSOR_NOTICES, 216, 148, 246, 30 }, { IDC_BTN_SENSOR_TEST, 468, 148, 246, 30 },
-        { IDC_LBL_SENSOR_STATUS, 216, 184, 500, 88 },
-        { IDC_CHK_HARDWARE_SENSORS, 216, 400, 500, 26 },
-        { IDC_BTN_SENSOR_ELEVATE, 216, 442, 246, 34 }, { IDC_BTN_SENSOR_USE, 468, 442, 246, 34 },
-
-        { IDC_BTN_DEFAULTS, 214, 510, 157, 35 }, { IDC_BTN_APPLY, 450, 510, 78, 35 },
-        { IDC_BTN_CANCEL, 536, 510, 78, 35 }, { IDC_BTN_SAVE, 622, 510, 118, 35 },
-    };
-    RECT client;
-    GetClientRect(hWnd, &client);
-    int footer = client.bottom - Px(70);
-    for (const auto& p : positions) {
-        HWND control = GetDlgItem(hWnd, p.id);
-        int y = Px(p.y), height = Px(p.height);
-        if (p.id == IDC_BTN_DEFAULTS || p.id == IDC_BTN_APPLY || p.id == IDC_BTN_CANCEL || p.id == IDC_BTN_SAVE)
-            y = client.bottom - Px(50);
-        if (p.id == IDC_BTN_SENSOR_USE || p.id == IDC_BTN_SENSOR_ELEVATE) y = footer - Px(48);
-        if (p.id == IDC_CHK_HARDWARE_SENSORS) y = footer - Px(90);
-        if (p.id == IDC_LBL_SENSOR_STATUS) height = std::min(height, std::max(0, footer - Px(98) - y));
-        if (control) MoveWindow(control, Px(p.x), y, Px(p.width), height, TRUE);
+static void DrawField(HDC dc, HWND combo) {
+    RECT r;
+    GetClientRect(combo, &r);
+    const bool editable = GetDlgCtrlID(combo) == IDC_COMBO_FONT;
+    const bool focused = GetFocus() == combo || IsChild(combo, GetFocus());
+    ui::Fill(dc, r, style.card);
+    ui::Box(dc, r, Px(4), style.control, focused ? style.accent : style.edge, focused ? Px(2) : 1);
+    RECT arrow = {r.right - Px(32), 0, r.right, r.bottom};
+    ui::Text(dc, arrow, style.symbols, style.secondary, L"\xe70d", DT_CENTER);
+    if (!editable) {
+        wchar_t label[128] = {};
+        GetWindowTextW(combo, label, _countof(label));
+        r.left += Px(12);
+        r.right -= Px(32);
+        ui::Text(dc, r, style.body, style.text, label);
     }
 }
 
-static void DrawFontPreview(HWND hWnd, HDC hdc) {
-    if (g_currentTab != 2) return;
-    RECT preview = { Px(216), Px(368), Px(688), Px(458) };
-    HGDIOBJ oldBrush = SelectObject(hdc, hControlBrush);
-    HGDIOBJ oldPen = SelectObject(hdc, hCardBorderPen);
-    Rectangle(hdc, preview.left, preview.top, preview.right, preview.bottom);
-    SelectObject(hdc, oldBrush);
-    SelectObject(hdc, oldPen);
+// Keep the native combo's list, editable text, accessibility and keyboard behavior.
+static LRESULT CALLBACK ComboProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
+        PAINTSTRUCT ps;
+        HDC dc = msg == WM_PAINT ? BeginPaint(hwnd, &ps) : (HDC)wp;
+        DrawField(dc, hwnd);
+        if (msg == WM_PAINT) EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return TRUE;
+    LRESULT result = DefSubclassProc(hwnd, msg, wp, lp);
+    if (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == CB_SETCURSEL || msg == CB_SHOWDROPDOWN ||
+        msg == WM_LBUTTONUP || msg == WM_LBUTTONDOWN || msg == WM_KEYDOWN)
+        InvalidateRect(hwnd, NULL, FALSE);
+    return result;
+}
 
+static void CreateControls(HWND hwnd) {
+    auto add = [hwnd](int id, const wchar_t* type, const wchar_t* name, DWORD flags) {
+        return CreateWindowExW(0, type, name, WS_CHILD | flags, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)id, NULL, NULL);
+    };
+    auto label = [&](int id, const wchar_t* name) { add(id, L"STATIC", name, SS_NOPREFIX | SS_CENTERIMAGE); };
+    auto button = [&](int id, const wchar_t* name) { add(id, L"BUTTON", name, WS_TABSTOP | BS_PUSHBUTTON); };
+    label(IDC_PAGE_TITLE, L"");
+    label(IDC_PAGE_DESCRIPTION, L"");
+    for (int i = 0; i < _countof(pages); ++i)
+        add(IDC_TAB_BTN_BASE + i, L"BUTTON", pages[i].title, BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP | WS_TABSTOP : 0));
+    for (const auto& item : readings)
+        add(item.id, L"BUTTON", item.name, BS_AUTOCHECKBOX | WS_TABSTOP | (item.id == IDC_CHK_NET ? WS_GROUP : 0));
+    for (const auto& row : rows) {
+        if (!row.label) {
+            add(row.id, L"BUTTON", row.name, BS_AUTOCHECKBOX | WS_TABSTOP);
+            continue;
+        }
+        label(row.label, row.name);
+        if (IsNumberField(row.id)) {
+            bool signedValue = row.id == IDC_EDIT_OFFSETX || row.id == IDC_EDIT_OFFSETY;
+            add(row.id, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL | (signedValue ? 0 : ES_NUMBER));
+        } else {
+            HWND combo = add(row.id, L"COMBOBOX", NULL, WS_TABSTOP | WS_VSCROLL | WS_CLIPCHILDREN |
+                CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | (row.id == IDC_COMBO_FONT ? CBS_DROPDOWN | CBS_AUTOHSCROLL : CBS_DROPDOWNLIST));
+            SetWindowSubclass(combo, ComboProc, 1, 0);
+        }
+    }
+    label(IDC_LBL_METRIC_NOTE, L"Estimated temperatures start with ~.");
+    label(IDC_LBL_LAYOUT_NOTE, L"The monitor moves to a clear space if the taskbar gets crowded.");
+    label(IDC_LBL_TYPE_NOTE, L"Preview");
+    label(IDC_LBL_COLOR_NOTE, L"");
+    label(IDC_LBL_AUTOSTART_STATUS, L"");
+    for (int i = 0; i < _countof(swatches); ++i) button(IDC_BTN_COL_LABEL + i, swatches[i]);
+    label(IDC_LBL_SENSOR_NOTE, L"Windows may ask for administrator approval to read your sensors.");
+    button(IDC_BTN_SENSOR_NOTICES, L"Source and licenses");
+    button(IDC_BTN_SENSOR_TEST, L"Refresh sensors");
+    add(IDC_LBL_SENSOR_STATUS, L"STATIC", L"", SS_LEFT | SS_NOPREFIX);
+    button(IDC_BTN_SENSOR_ELEVATE, L"Enable sensor access");
+    button(IDC_BTN_SENSOR_USE, L"Use detected readings");
+    button(IDC_BTN_DEFAULTS, L"Reset to defaults");
+    button(IDC_BTN_APPLY, L"Apply");
+    button(IDC_BTN_CANCEL, L"Cancel");
+    button(IDC_BTN_SAVE, L"Save and close");
+}
+
+static void LayoutSettingsControls(HWND hwnd, UINT dpi) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    dpi = std::min({dpi, (UINT)MulDiv(client.right, 96, 760), (UINT)MulDiv(client.bottom, 96, 424)});
+    style.SetDpi(hwnd, dpi, 28);
+    if (s_logo) DestroyIcon(s_logo);
+    s_logo = nullptr;
+    LoadIconWithScaleDown(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_TASKBARMONITOR), Px(40), Px(40), &s_logo);
+    pageHeight = std::min(Px(560), int(client.bottom));
+    SendDlgItemMessageW(hwnd, IDC_PAGE_TITLE, WM_SETFONT, (WPARAM)style.title, FALSE);
+    SendDlgItemMessageW(hwnd, IDC_LBL_TYPE_NOTE, WM_SETFONT, (WPARAM)style.strong, FALSE);
+    for (int id : {IDC_LBL_METRIC_NOTE, IDC_LBL_LAYOUT_NOTE, IDC_LBL_AUTOSTART_STATUS, IDC_LBL_COLOR_NOTE, IDC_LBL_SENSOR_NOTE})
+        SendDlgItemMessageW(hwnd, id, WM_SETFONT, (WPARAM)style.small, FALSE);
+    const int left = Px(224), right = client.right - Px(28), w = right - left;
+    auto place = [hwnd](int id, int x, int y, int width, int height) {
+        MoveWindow(GetDlgItem(hwnd, id), x, y, width, height, FALSE);
+    };
+    place(IDC_PAGE_TITLE, left, Y(80) - Px(60), w, Px(60) - Px(22));
+    place(IDC_PAGE_DESCRIPTION, left, Y(80) - Px(22), w, Px(22));
+    for (int i = 0; i < _countof(pages); ++i)
+        place(IDC_TAB_BTN_BASE + i, Px(12), Y(96) + Px(i * 40), Px(188), Px(36));
+    int step = (Y(310) - Y(96)) / 5, target = std::min(Px(36), step);
+    for (int i = 0; i < _countof(readings); ++i)
+        place(readings[i].id, left + Px(10) + (i / 5) * (w / 2),
+              Y(96) + (step - target) / 2 + (i % 5) * step, w / 2 - Px(20), target);
+    for (const auto& row : rows) {
+        int center = Y(row.top + 30);
+        if (!row.label) {
+            place(row.id, left + Px(6), Y(row.top + 6), w - Px(12), Y(48));
+            continue;
+        }
+        int width = Px(row.width), x = right - Px(16) - width;
+        place(row.label, left + Px(52), center - Px(16), w - width - Px(80), Px(32));
+        if (IsNumberField(row.id)) {
+            place(row.id, x + Px(10), center - Px(10), width - Px(20), Px(20));
+        } else {
+            HWND combo = GetDlgItem(hwnd, row.id);
+            SendMessageW(combo, CB_SETITEMHEIGHT, 0, Px(32));
+            SendMessageW(combo, CB_SETITEMHEIGHT, -1, Px(32) - 6);
+            place(row.id, x, center - Px(16), width, Px(240));
+            if (row.id == IDC_COMBO_FONT) {
+                COMBOBOXINFO info = {sizeof(info)};
+                if (GetComboBoxInfo(combo, &info))
+                    MoveWindow(info.hwndItem, Px(12), Px(6), width - Px(48), Px(20), FALSE);
+            }
+        }
+    }
+    place(IDC_LBL_METRIC_NOTE, left + Px(26), Y(448), w - Px(26), Y(24));
+    place(IDC_LBL_LAYOUT_NOTE, left + Px(26), Y(424), w - Px(26), Y(24));
+    place(IDC_LBL_TYPE_NOTE, left, Y(304), w, Px(20));
+    place(IDC_LBL_COLOR_NOTE, left, Y(296), w, Px(20));
+    for (int i = 0; i < _countof(swatches); ++i)
+        place(IDC_BTN_COL_LABEL + i, left + (i % 2) * (w / 2 + Px(4)), Y(328 + i / 2 * 48), w / 2 - Px(4), Y(40));
+    place(IDC_LBL_AUTOSTART_STATUS, left + Px(52), Y(279), w - Px(68), Y(22));
+    place(IDC_LBL_SENSOR_NOTE, left, Y(92), w, Y(28));
+    place(IDC_BTN_SENSOR_NOTICES, left, Y(148) - Px(16), w / 2 - Px(4), Px(32));
+    place(IDC_BTN_SENSOR_TEST, left + w / 2 + Px(4), Y(148) - Px(16), w / 2 - Px(4), Px(32));
+    place(IDC_LBL_SENSOR_STATUS, left + Px(18), Y(192), w - Px(36), Y(108));
+    place(IDC_BTN_SENSOR_ELEVATE, left, Y(408) - Px(16), w / 2 - Px(4), Px(32));
+    place(IDC_BTN_SENSOR_USE, left + w / 2 + Px(4), Y(408) - Px(16), w / 2 - Px(4), Px(32));
+    int footer = client.bottom - Y(34) - Px(16);
+    place(IDC_BTN_DEFAULTS, left, footer, Px(144), Px(32));
+    place(IDC_BTN_APPLY, right - Px(296), footer, Px(80), Px(32));
+    place(IDC_BTN_CANCEL, right - Px(208), footer, Px(80), Px(32));
+    place(IDC_BTN_SAVE, right - Px(120), footer, Px(120), Px(32));
+    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+static void ShowTabControls(HWND hwnd, int page) {
+    g_currentTab = page;
+    auto show = [hwnd](int id, bool visible) { ShowWindow(GetDlgItem(hwnd, id), visible ? SW_SHOWNA : SW_HIDE); };
+    SetDlgItemTextW(hwnd, IDC_PAGE_TITLE, pages[page].title);
+    SetDlgItemTextW(hwnd, IDC_PAGE_DESCRIPTION, pages[page].description);
+    for (int id : {IDC_PAGE_TITLE, IDC_PAGE_DESCRIPTION, IDC_BTN_DEFAULTS, IDC_BTN_APPLY, IDC_BTN_CANCEL, IDC_BTN_SAVE}) show(id, true);
+    for (int i = 0; i < _countof(pages); ++i) show(IDC_TAB_BTN_BASE + i, true);
+    CheckRadioButton(hwnd, IDC_TAB_0, IDC_TAB_5, IDC_TAB_BTN_BASE + page);
+    for (const auto& item : readings) show(item.id, page == 0);
+    for (const auto& row : rows) {
+        if (row.label) show(row.label, row.page == page);
+        show(row.id, row.page == page);
+    }
+    for (int i = 0; i < 4; ++i) show(IDC_LBL_METRIC_NOTE + i, page == i);
+    for (int id = IDC_BTN_COL_LABEL; id <= IDC_BTN_COL_BG; ++id) show(id, page == 3);
+    show(IDC_LBL_AUTOSTART_STATUS, page == 4);
+    for (int id : {IDC_LBL_SENSOR_NOTE, IDC_BTN_SENSOR_NOTICES, IDC_BTN_SENSOR_TEST, IDC_LBL_SENSOR_STATUS,
+                   IDC_BTN_SENSOR_ELEVATE, IDC_BTN_SENSOR_USE}) show(id, page == 5);
+    if (GetFocus() && IsChild(hwnd, GetFocus()) && !IsWindowVisible(GetFocus())) SetFocus(GetDlgItem(hwnd, IDC_TAB_BTN_BASE + page));
+    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+static void DrawFontPreview(HWND hWnd, HDC dc, RECT preview) {
     wchar_t family[64] = { 0 };
     GetDlgItemTextW(hWnd, IDC_COMBO_FONT, family, _countof(family));
     if (!family[0]) wcscpy_s(family, g_config.fontFamily);
@@ -184,97 +294,124 @@ static void DrawFontPreview(HWND hWnd, HDC hdc) {
     int selection = (int)SendMessageW(GetDlgItem(hWnd, IDC_COMBO_FONTWEIGHT), CB_GETCURSEL, 0, 0);
     int weight = selection == 3 ? FW_BOLD : selection == 2 ? FW_SEMIBOLD :
                  selection == 1 ? FW_MEDIUM : FW_NORMAL;
-    HFONT previewFont = CreateFontW(-MulDiv(points, s_dpi, 72), 0, 0, 0, weight,
-        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, family);
-    HFONT oldFont = (HFONT)SelectObject(hdc, previewFont);
-    SetBkMode(hdc, TRANSPARENT);
-
-    wchar_t cpu[32], memory[32];
-    swprintf(cpu, _countof(cpu), L"%.0f%%", g_metrics.cpuUsage);
-    swprintf(memory, _countof(memory), L"%.0f%%", g_metrics.memUsage);
-    const wchar_t* labels[] = { L"CPU", L"RAM" };
-    const wchar_t* values[] = { cpu, memory };
-    for (int column = 0; column < 2; ++column) {
-        int left = Px(column == 0 ? 238 : 452);
-        RECT label = { left, Px(377), left + Px(180), Px(415) };
-        RECT value = { left, Px(417), left + Px(180), Px(455) };
-        SetTextColor(hdc, s_colTextSecondary);
-        DrawTextW(hdc, labels[column], -1, &label, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-        SetTextColor(hdc, s_colTextPrimary);
-        DrawTextW(hdc, values[column], -1, &value, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-    }
-    SelectObject(hdc, oldFont);
-    DeleteObject(previewFont);
+    HFONT font = CreateFontW(-MulDiv(points, style.dpi, 72), 0, 0, 0, weight, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, family);
+    wchar_t sample[96];
+    swprintf_s(sample, L"CPU  %.0f%%       RAM  %.0f%%", g_metrics.cpuUsage, g_metrics.memUsage);
+    ui::Box(dc, preview, Px(5), style.card, style.edge);
+    ui::Text(dc, preview, font, style.text, sample, DT_CENTER);
+    DeleteObject(font);
 }
 
-static void UpdateSettingsTheme(HWND hWnd) {
-    if (g_settingsThemeMode == 0) { // System
-        DWORD isLight = 0, size = sizeof(DWORD);
-        HKEY hKey;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-            RegQueryValueExW(hKey, L"SystemUsesLightTheme", NULL, NULL, (LPBYTE)&isLight, &size);
-            RegCloseKey(hKey);
+static RECT NumberBox(int right, const Row& row) {
+    int y = Y(row.top + 30) - Px(16);
+    return {right - Px(row.width + 16), y, right - Px(16), y + Px(32)};
+}
+
+static void DrawPage(HWND hwnd, HDC dc) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    const int left = Px(224), right = client.right - Px(28);
+    ui::Fill(dc, client, style.window);
+    HICON icon = s_logo ? s_logo : (HICON)GetClassLongPtrW(hwnd, GCLP_HICON);
+    DrawIconEx(dc, Px(20), Px(26), icon, Px(40), Px(40), 0, NULL, DI_NORMAL);
+    ui::Text(dc, {Px(72), Px(24), Px(208), Px(46)}, style.strong, style.text, L"TaskbarMonitor");
+    ui::Text(dc, {Px(72), Px(46), Px(208), Px(66)}, style.small, style.secondary, L"Settings");
+    auto card = [&](int top, int bottom) {
+        ui::Box(dc, {left, Y(top), right, Y(bottom)}, Px(5), style.card, style.highContrast ? style.edge : style.window);
+    };
+    if (g_currentTab == 0) card(96, 310);
+    if (g_currentTab == 5) card(180, 310);
+    if (g_currentTab == 0 || g_currentTab == 1) {
+        int y = g_currentTab == 0 ? 448 : 424;
+        ui::Text(dc, {left, Y(y), left + Px(20), Y(y + 24)}, style.icons, style.secondary, L"\xe946", DT_CENTER);
+    }
+    for (const auto& row : rows) {
+        if (row.page != g_currentTab) continue;
+        card(row.top, row.top + (row.id == IDC_CHK_AUTOSTART ? 80 : 60));
+        if (!row.label) continue;
+        ui::Text(dc, {left + Px(16), Y(row.top), left + Px(36), Y(row.top + 60)}, style.icons, style.text, row.icon, DT_CENTER);
+        if (IsNumberField(row.id)) {
+            bool focused = GetFocus() == GetDlgItem(hwnd, row.id);
+            RECT box = NumberBox(right, row);
+            ui::Box(dc, box, Px(4), style.control, style.edge);
+            RECT line = {box.left + Px(2), box.bottom - (focused ? Px(2) : 1), box.right - Px(2), box.bottom};
+            ui::Fill(dc, line, focused ? style.accent : style.stroke);
         }
-        s_isDarkMode = (isLight == 0);
-    } else if (g_settingsThemeMode == 1) {
-        s_isDarkMode = true;
-    } else {
-        s_isDarkMode = false;
     }
-
-    if (s_isDarkMode) {
-        s_colWindowBg      = RGB(30, 32, 35);
-        s_colCardBg        = RGB(39, 42, 46);
-        s_colControlBg     = RGB(48, 52, 57);
-        s_colBorder        = RGB(65, 70, 76);
-        s_colTextPrimary   = RGB(245, 247, 249);
-        s_colTextSecondary = RGB(178, 183, 189);
-        s_colAccent        = RGB(115, 215, 255);
-    } else {
-        s_colWindowBg      = RGB(250, 251, 252);
-        s_colCardBg        = RGB(238, 241, 243);
-        s_colControlBg     = RGB(246, 248, 249);
-        s_colBorder        = RGB(210, 216, 221);
-        s_colTextPrimary   = RGB(27, 35, 41);
-        s_colTextSecondary = RGB(83, 96, 106);
-        s_colAccent        = RGB(14, 107, 145);
-    }
-
-    BOOL dwmDark = s_isDarkMode ? TRUE : FALSE;
-    DwmSetWindowAttribute(hWnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dwmDark, sizeof(dwmDark));
-    const DWORD captionColorAttribute = 35;
-    const DWORD captionTextAttribute = 36;
-    DwmSetWindowAttribute(hWnd, captionColorAttribute, &s_colCardBg, sizeof(s_colCardBg));
-    DwmSetWindowAttribute(hWnd, captionTextAttribute, &s_colTextPrimary, sizeof(s_colTextPrimary));
-
-    if (hBgBrush) DeleteObject(hBgBrush);
-    if (hCardBrush) DeleteObject(hCardBrush);
-    if (hControlBrush) DeleteObject(hControlBrush);
-    if (hCardBorderPen) DeleteObject(hCardBorderPen);
-
-    hBgBrush       = CreateSolidBrush(s_colWindowBg);
-    hCardBrush     = CreateSolidBrush(s_colCardBg);
-    hControlBrush  = CreateSolidBrush(s_colControlBg);
-    hCardBorderPen = CreatePen(PS_SOLID, 1, s_colBorder);
-
-    InvalidateRect(hWnd, NULL, TRUE);
+    if (g_currentTab == 2) DrawFontPreview(hwnd, dc, {left, Y(336), right, Y(440)});
+    ui::Fill(dc, {left, client.bottom - Y(68), right, client.bottom - Y(68) + 1}, style.edge);
 }
 
-static void RefreshComboThemes(HWND hWnd) {
-    const int comboIds[] = { IDC_COMBO_DRIVE, IDC_COMBO_NETUNIT, IDC_COMBO_ALIGN,
-                             IDC_COMBO_FONT, IDC_COMBO_FONTWEIGHT, IDC_COMBO_THEME,
-                             IDC_COMBO_SETTINGSTHEME };
-    for (int id : comboIds) {
-        HWND combo = GetDlgItem(hWnd, id);
-        if (!combo) continue;
-        SendMessageW(combo, WM_THEMECHANGED, 0, 0);
-        COMBOBOXINFO info = {};
-        info.cbSize = sizeof(info);
-        if (GetComboBoxInfo(combo, &info) && info.hwndList)
-            SendMessageW(info.hwndList, WM_THEMECHANGED, 0, 0);
-        InvalidateRect(combo, NULL, TRUE);
+static void DrawButton(const NMCUSTOMDRAW& draw) {
+    HWND button = draw.hdr.hwndFrom;
+    int id = GetDlgCtrlID(button);
+    HDC dc = draw.hdc;
+    RECT r = draw.rc;
+    bool checked = SendMessageW(button, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    bool hot = draw.uItemState & CDIS_HOT, down = draw.uItemState & CDIS_SELECTED;
+    bool enabled = IsWindowEnabled(button);
+    COLORREF ink = enabled ? style.text : style.disabled;
+    if (id >= IDC_TAB_0 && id <= IDC_TAB_5) {
+        const auto& page = pages[id - IDC_TAB_BTN_BASE];
+        ui::Fill(dc, r, style.window);
+        if (checked || hot || down) ui::Box(dc, r, Px(4), checked || down ? style.selected : style.hover);
+        if (style.highContrast && (checked || down)) ink = style.onAccent;
+        if (checked) {
+            RECT mark = {0, (r.bottom - Px(16)) / 2, Px(3), (r.bottom + Px(16)) / 2};
+            ui::Box(dc, mark, Px(2), style.highContrast ? ink : style.accent);
+        }
+        ui::Text(dc, {Px(14), 0, Px(36), r.bottom}, style.icons, ink, page.icon, DT_CENTER);
+        ui::Text(dc, {Px(48), 0, r.right, r.bottom}, style.body, ink, page.title);
+        if (checked) r.left += Px(4); // Keep the focus ring clear of the selection mark.
+    } else if ((GetWindowLongPtrW(button, GWL_STYLE) & BS_TYPEMASK) == BS_AUTOCHECKBOX) {
+        wchar_t name[100];
+        GetWindowTextW(button, name, _countof(name));
+        ui::Fill(dc, r, style.card);
+        if (enabled && (hot || down)) ui::Box(dc, r, Px(4), style.hover);
+        const int y = (r.bottom - Px(20)) / 2;
+        COLORREF track = !enabled ? style.disabled : checked ? style.accent : style.stroke;
+        COLORREF tick = enabled ? style.onAccent : style.card;
+        auto row = std::find_if(std::begin(rows), std::end(rows), [id](const Row& row) { return row.id == id; });
+        if (row == std::end(rows)) {
+            RECT box = {Px(8), y, Px(28), y + Px(20)};
+            ui::Box(dc, box, Px(4), checked ? track : CLR_INVALID, checked ? CLR_INVALID : track);
+            if (checked) ui::Text(dc, box, style.symbols, tick, L"\xe73e", DT_CENTER);
+            ui::Text(dc, {Px(38), 0, r.right, r.bottom}, style.body, ink, name);
+        } else {
+            ui::Text(dc, {Px(10), 0, Px(30), r.bottom}, style.icons, ink, row->icon, DT_CENTER);
+            ui::Text(dc, {Px(46), 0, r.right - Px(104), r.bottom}, style.body, ink, name);
+            ui::Text(dc, {r.right - Px(100), 0, r.right - Px(68), r.bottom}, style.body, ink, checked ? L"On" : L"Off", DT_RIGHT);
+            RECT rail = {r.right - Px(54), y, r.right - Px(14), y + Px(20)};
+            ui::Box(dc, rail, Px(10), checked ? track : CLR_INVALID, checked ? CLR_INVALID : track);
+            int size = Px(hot && enabled ? 14 : 12);
+            int center = checked ? rail.right - Px(10) : rail.left + Px(10);
+            int x = center - size / 2, top = (r.bottom - size) / 2;
+            ui::Box(dc, {x, top, x + size, top + size}, size, checked ? tick : ink);
+        }
+    } else {
+        COLORREF swatch = id >= IDC_BTN_COL_LABEL && id <= IDC_BTN_COL_BG ? *swatchColors[id - IDC_BTN_COL_LABEL] : CLR_INVALID;
+        style.Button(draw, style.window, id == IDC_BTN_SAVE, swatch, id == IDC_BTN_SENSOR_ELEVATE && !IsProcessElevated());
+        return;
     }
+    style.Focus(dc, r, button, ink);
+}
+
+static void DrawOption(const DRAWITEMSTRUCT& draw) {
+    if (draw.itemID == (UINT)-1 || (draw.itemState & ODS_COMBOBOXEDIT)) return;
+    wchar_t label[128] = {};
+    SendMessageW(draw.hwndItem, CB_GETLBTEXT, draw.itemID, (LPARAM)label);
+    RECT r = draw.rcItem;
+    bool selected = draw.itemState & ODS_SELECTED;
+    ui::Fill(draw.hDC, r, style.control);
+    if (selected) {
+        InflateRect(&r, -Px(3), -1);
+        ui::Box(draw.hDC, r, Px(4), style.selected);
+        ui::Box(draw.hDC, {r.left, r.top + Px(7), r.left + Px(3), r.bottom - Px(7)}, Px(2), style.accent);
+        InflateRect(&r, Px(3), 1);
+    }
+    r.left += Px(12);
+    ui::Text(draw.hDC, r, style.body, selected && style.highContrast ? style.onAccent : style.text, label);
 }
 
 static void PickColor(HWND hWnd, COLORREF& targetColor, int btnId) {
@@ -291,71 +428,6 @@ static void PickColor(HWND hWnd, COLORREF& targetColor, int btnId) {
     }
 }
 
-static void ShowTabControls(HWND hWnd, int tabIndex) {
-    g_currentTab = tabIndex;
-
-    static const wchar_t* titles[] = { L"Metrics", L"Position", L"Text", L"Colors", L"System", L"Temperatures" };
-    static const wchar_t* descriptions[] = {
-        L"Choose the readings shown on the taskbar.",
-        L"Place the monitor and set the space between readings.",
-        L"Set the typeface used for labels and values.",
-        L"Choose a preset or edit the monitor palette.",
-        L"Control updates, startup, and how the monitor handles clicks.",
-        L"Read verified CPU and GPU sensors built into TaskbarMonitor."
-    };
-    SetWindowTextW(GetDlgItem(hWnd, IDC_PAGE_TITLE), titles[tabIndex]);
-    SetWindowTextW(GetDlgItem(hWnd, IDC_PAGE_DESCRIPTION), descriptions[tabIndex]);
-
-    const int tab0Controls[] = { 
-        IDC_CHK_NET, IDC_CHK_CPU, IDC_CHK_GPU, IDC_CHK_CPUTEMP, IDC_CHK_GPUTEMP, 
-        IDC_CHK_RAM, IDC_CHK_DISK, IDC_CHK_BATTERY, IDC_CHK_UPTIME,
-        IDC_LBL_DRIVE, IDC_COMBO_DRIVE, IDC_LBL_NETUNIT, IDC_COMBO_NETUNIT,
-        IDC_LBL_METRIC_NOTE, 0
-    };
-    const int tab1Controls[] = { 
-        IDC_LBL_ALIGN, IDC_COMBO_ALIGN, IDC_LBL_OFFSETX, IDC_EDIT_OFFSETX, 
-        IDC_LBL_OFFSETY, IDC_EDIT_OFFSETY, IDC_LBL_SPACING, IDC_EDIT_SPACING, 
-        IDC_CHK_DIVIDERS, IDC_LBL_LAYOUT_NOTE, 0
-    };
-    const int tab2Controls[] = { 
-        IDC_LBL_FONT, IDC_COMBO_FONT, IDC_LBL_FONTSIZE, IDC_EDIT_FONTSIZE, 
-        IDC_LBL_FONTWEIGHT, IDC_COMBO_FONTWEIGHT, IDC_LBL_TYPE_NOTE, 0
-    };
-    const int tab3Controls[] = { 
-        IDC_LBL_THEME, IDC_COMBO_THEME, IDC_CHK_TRANS_BG, IDC_CHK_AUTOCONTRAST,
-        IDC_BTN_COL_LABEL, IDC_BTN_COL_VALUE, IDC_BTN_COL_UP, 
-        IDC_BTN_COL_DOWN, IDC_BTN_COL_DIV, IDC_BTN_COL_BG, IDC_LBL_COLOR_NOTE, 0
-    };
-    const int tab4Controls[] = { 
-        IDC_LBL_RATE, IDC_EDIT_RATE, IDC_CHK_AUTOSTART, IDC_CHK_CLICKTHROUGH,
-         IDC_LBL_AUTOSTART_STATUS, IDC_LBL_SETTINGSTHEME, IDC_COMBO_SETTINGSTHEME,
-         IDC_CHK_AUTOUPDATE, 0
-    };
-    const int tab5Controls[] = {
-        IDC_CHK_HARDWARE_SENSORS, IDC_LBL_SENSOR_NOTE, IDC_BTN_SENSOR_NOTICES, IDC_BTN_SENSOR_TEST,
-        IDC_LBL_SENSOR_STATUS, IDC_BTN_SENSOR_USE, IDC_BTN_SENSOR_ELEVATE, 0
-    };
-
-    auto SetControlsVisible = [&](const int* ids, bool visible) {
-        for (int i = 0; ids[i] != 0; i++) {
-            HWND hCtrl = GetDlgItem(hWnd, ids[i]);
-            if (hCtrl) ShowWindow(hCtrl, visible ? SW_SHOW : SW_HIDE);
-        }
-    };
-
-    SetControlsVisible(tab0Controls, tabIndex == 0);
-    SetControlsVisible(tab1Controls, tabIndex == 1);
-    SetControlsVisible(tab2Controls, tabIndex == 2);
-    SetControlsVisible(tab3Controls, tabIndex == 3);
-    SetControlsVisible(tab4Controls, tabIndex == 4);
-    SetControlsVisible(tab5Controls, tabIndex == 5);
-
-    for (int i = 0; i < 6; i++) {
-        InvalidateRect(GetDlgItem(hWnd, IDC_TAB_BTN_BASE + i), NULL, TRUE);
-    }
-    InvalidateRect(hWnd, NULL, TRUE);
-}
-
 static void UpdateColorPickerAvailability(HWND hWnd) {
     int selected = (int)SendMessageW(GetDlgItem(hWnd, IDC_COMBO_THEME), CB_GETCURSEL, 0, 0);
     bool custom = selected == THEME_CUSTOM;
@@ -365,23 +437,6 @@ static void UpdateColorPickerAvailability(HWND hWnd) {
     SetWindowTextW(GetDlgItem(hWnd, IDC_LBL_COLOR_NOTE),
                    custom ? L"Choose a swatch to set its color."
                           : L"Select Custom to edit individual colors.");
-}
-
-static const wchar_t* GetAutostartStatusText(const AutostartInfo& info) {
-    switch (info.status) {
-    case AUTOSTART_NOT_CONFIGURED:
-        return L"Startup status: Not configured";
-    case AUTOSTART_ENABLED:
-        return L"Startup status: Enabled";
-    case AUTOSTART_DISABLED_BY_SYSTEM:
-        return L"Startup status: Disabled by Windows";
-    case AUTOSTART_OTHER_PATH:
-        return L"Startup status: Another copy is configured";
-    case AUTOSTART_UNAVAILABLE:
-    default:
-        if (info.isPolicyManaged) return L"Startup status: Controlled by system policy";
-        return L"Startup status: Unable to verify";
-    }
 }
 
 static void RefreshAutostartControls(HWND hWnd, bool updateCheckboxAndSnapshot) {
@@ -461,7 +516,6 @@ static void UpdateSensorStatus(HWND hWnd) {
     else if (installDriver) action = L"Install sensor driver";
     else if (elevated) action = L"Administrator access enabled";
     SetWindowTextW(elevation, action);
-    SendMessageW(elevation, BCM_SETSHIELD, 0, !elevated);
     EnableWindow(GetDlgItem(hWnd, IDC_BTN_SENSOR_TEST), sensorsEnabled && !s_sensorCheckPending);
 }
 
@@ -471,7 +525,6 @@ void RefreshHardwareSensorStatus() {
 
 void ShowTemperatureSettings() {
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
-        g_currentTab = 5;
         ShowTabControls(g_hSettingsWnd, 5);
         if (g_config.useLibreHardware && !GetHardwareSensorStatus().checked) {
             s_sensorCheckPending = RequestHardwareSensorRefresh();
@@ -587,8 +640,6 @@ static bool ApplyCurrentSettings(HWND hWnd) {
 static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
-        DWORD cornerPref = 2;
-        DwmSetWindowAttribute(hWnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
         s_colLabel   = g_config.colLabel;
         s_colValue   = g_config.colValue;
         s_colNetUp   = g_config.colNetUp;
@@ -596,118 +647,17 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
         s_colDivider = g_config.colDivider;
         s_colBg      = g_config.colBackground;
 
-        UpdateSettingsTheme(hWnd);
-
-        CreateWindowExW(0, L"STATIC", L"Metrics", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-            0, 0, 0, 0, hWnd, (HMENU)IDC_PAGE_TITLE, NULL, NULL);
-        CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
-            0, 0, 0, 0, hWnd, (HMENU)IDC_PAGE_DESCRIPTION, NULL, NULL);
-
-        const wchar_t* tabTitles[] = { L"Metrics", L"Position", L"Text", L"Colors", L"System", L"Temperatures" };
-        for (int i = 0; i < 6; i++) {
-            CreateWindowExW(0, L"BUTTON", tabTitles[i],
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                0, 0, 0, 0, hWnd, (HMENU)(UINT_PTR)(IDC_TAB_BTN_BASE + i), NULL, NULL);
-        }
-
-        // --- TAB 0: Metrics (Structured Two-Column Grid) ---
-        CreateWindowExW(0, L"BUTTON", L"Network speed", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 62, 205, 22, hWnd, (HMENU)IDC_CHK_NET, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"CPU use", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 92, 205, 22, hWnd, (HMENU)IDC_CHK_CPU, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"GPU use", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 122, 205, 22, hWnd, (HMENU)IDC_CHK_GPU, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Memory", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 152, 205, 22, hWnd, (HMENU)IDC_CHK_RAM, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Battery", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 182, 205, 22, hWnd, (HMENU)IDC_CHK_BATTERY, NULL, NULL);
-
-        CreateWindowExW(0, L"BUTTON", L"CPU temperature", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 255, 62, 205, 22, hWnd, (HMENU)IDC_CHK_CPUTEMP, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"GPU temperature", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 255, 92, 205, 22, hWnd, (HMENU)IDC_CHK_GPUTEMP, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Disk activity and free space", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 255, 122, 205, 22, hWnd, (HMENU)IDC_CHK_DISK, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Uptime", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 255, 152, 205, 22, hWnd, (HMENU)IDC_CHK_UPTIME, NULL, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Drive", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 230, 180, 20, hWnd, (HMENU)IDC_LBL_DRIVE, NULL, NULL);
-        HWND hComboDrive = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 235, 226, 120, 140, hWnd, (HMENU)IDC_COMBO_DRIVE, NULL, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Network units", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 268, 180, 20, hWnd, (HMENU)IDC_LBL_NETUNIT, NULL, NULL);
-        HWND hComboNetU  = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST, 235, 264, 195, 100, hWnd, (HMENU)IDC_COMBO_NETUNIT, NULL, NULL);
-        CreateWindowExW(0, L"STATIC", L"Temperatures fall back to a load-based estimate without a sensor.",
-            WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            0, 0, 0, 0, hWnd, (HMENU)IDC_LBL_METRIC_NOTE, NULL, NULL);
-
-        // --- TAB 1: Position and Layout ---
-        CreateWindowExW(0, L"STATIC", L"Taskbar position", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 70, 180, 20, hWnd, (HMENU)IDC_LBL_ALIGN, NULL, NULL);
-        HWND hComboAlign = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST, 235, 66, 195, 120, hWnd, (HMENU)IDC_COMBO_ALIGN, NULL, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Horizontal offset (px)", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 110, 180, 20, hWnd, (HMENU)IDC_LBL_OFFSETX, NULL, NULL);
-        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"12", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 235, 106, 95, 24, hWnd, (HMENU)IDC_EDIT_OFFSETX, NULL, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Vertical nudge (px)", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 150, 180, 20, hWnd, (HMENU)IDC_LBL_OFFSETY, NULL, NULL);
-        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 235, 146, 95, 24, hWnd, (HMENU)IDC_EDIT_OFFSETY, NULL, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Reading gap (px)", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 190, 180, 20, hWnd, (HMENU)IDC_LBL_SPACING, NULL, NULL);
-        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"10", WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 235, 186, 95, 24, hWnd, (HMENU)IDC_EDIT_SPACING, NULL, NULL);
-
-        CreateWindowExW(0, L"BUTTON", L"Show dividers between readings", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 238, 420, 22, hWnd, (HMENU)IDC_CHK_DIVIDERS, NULL, NULL);
-        CreateWindowExW(0, L"STATIC", L"Sits inside the taskbar; moves to a clear gap when needed.",
-            WS_CHILD | SS_LEFT | SS_NOPREFIX, 0, 0, 0, 0, hWnd, (HMENU)IDC_LBL_LAYOUT_NOTE, NULL, NULL);
-
-        // --- TAB 2: Typography ---
-        CreateWindowExW(0, L"STATIC", L"Font", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 75, 180, 20, hWnd, (HMENU)IDC_LBL_FONT, NULL, NULL);
-        HWND hComboFont = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | CBS_DROPDOWN | WS_VSCROLL, 235, 71, 215, 220, hWnd, (HMENU)IDC_COMBO_FONT, NULL, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Size (pt)", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 120, 180, 20, hWnd, (HMENU)IDC_LBL_FONTSIZE, NULL, NULL);
-        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"11", WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 235, 116, 95, 24, hWnd, (HMENU)IDC_EDIT_FONTSIZE, NULL, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Weight", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 165, 180, 20, hWnd, (HMENU)IDC_LBL_FONTWEIGHT, NULL, NULL);
-        HWND hComboWeight = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST, 235, 161, 180, 120, hWnd, (HMENU)IDC_COMBO_FONTWEIGHT, NULL, NULL);
-        CreateWindowExW(0, L"STATIC", L"Font preview · current CPU and memory readings", WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            0, 0, 0, 0, hWnd, (HMENU)IDC_LBL_TYPE_NOTE, NULL, NULL);
-
-        // --- TAB 3: Theme and Colors ---
-        CreateWindowExW(0, L"STATIC", L"Monitor palette", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 66, 180, 20, hWnd, (HMENU)IDC_LBL_THEME, NULL, NULL);
-        HWND hComboTheme = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST, 235, 62, 200, 120, hWnd, (HMENU)IDC_COMBO_THEME, NULL, NULL);
-
-        CreateWindowExW(0, L"BUTTON", L"Transparent taskbar background", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 100, 420, 22, hWnd, (HMENU)IDC_CHK_TRANS_BG, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Adjust text contrast automatically", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 128, 420, 22, hWnd, (HMENU)IDC_CHK_AUTOCONTRAST, NULL, NULL);
-        CreateWindowExW(0, L"STATIC", L"Select Custom to edit individual colors.", WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            0, 0, 0, 0, hWnd, (HMENU)IDC_LBL_COLOR_NOTE, NULL, NULL);
-
-        CreateWindowExW(0, L"BUTTON", L"Labels", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 36, 166, 200, 32, hWnd, (HMENU)IDC_BTN_COL_LABEL, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Values", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 250, 166, 200, 32, hWnd, (HMENU)IDC_BTN_COL_VALUE, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Upload (▲)", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 36, 206, 200, 32, hWnd, (HMENU)IDC_BTN_COL_UP, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Download (▼)", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 250, 206, 200, 32, hWnd, (HMENU)IDC_BTN_COL_DOWN, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Dividers", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 36, 246, 200, 32, hWnd, (HMENU)IDC_BTN_COL_DIV, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Background", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 250, 246, 200, 32, hWnd, (HMENU)IDC_BTN_COL_BG, NULL, NULL);
-
-        // --- TAB 4: Advanced ---
-        CreateWindowExW(0, L"BUTTON", L"Check for updates automatically", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hWnd, (HMENU)IDC_CHK_AUTOUPDATE, NULL, NULL);
-        CreateWindowExW(0, L"STATIC", L"Refresh interval (ms)", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 75, 180, 20, hWnd, (HMENU)IDC_LBL_RATE, NULL, NULL);
-        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1000", WS_CHILD | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL, 235, 71, 105, 24, hWnd, (HMENU)IDC_EDIT_RATE, NULL, NULL);
-
-        CreateWindowExW(0, L"STATIC", L"Settings theme", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 120, 180, 20, hWnd, (HMENU)IDC_LBL_SETTINGSTHEME, NULL, NULL);
-        HWND hComboSettingsTheme = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_TABSTOP | CBS_DROPDOWNLIST, 235, 116, 195, 120, hWnd, (HMENU)IDC_COMBO_SETTINGSTHEME, NULL, NULL);
-
-        CreateWindowExW(0, L"BUTTON", L"Start with Windows", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 168, 420, 22, hWnd, (HMENU)IDC_CHK_AUTOSTART, NULL, NULL);
-        CreateWindowExW(0, L"STATIC", L"Startup status: Checking...", WS_CHILD | SS_LEFT | SS_NOPREFIX, 36, 194, 420, 20, hWnd, (HMENU)IDC_LBL_AUTOSTART_STATUS, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Let clicks pass through to the taskbar", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 36, 222, 420, 22, hWnd, (HMENU)IDC_CHK_CLICKTHROUGH, NULL, NULL);
-        // --- TAB 5: Embedded sensor engine ---
-        CreateWindowExW(0, L"BUTTON", L"Use built-in hardware sensors", WS_CHILD | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 0, 0, hWnd, (HMENU)IDC_CHK_HARDWARE_SENSORS, NULL, NULL);
-        CreateWindowExW(0, L"STATIC",
-            L"~ marks estimates. Enable sensor access applies settings and uses UAC.",
-            WS_CHILD | SS_LEFT | SS_NOPREFIX,
-            0, 0, 0, 0, hWnd, (HMENU)IDC_LBL_SENSOR_NOTE, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Source and licenses", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_SENSOR_NOTICES, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Refresh sensors", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_SENSOR_TEST, NULL, NULL);
-        CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_NOPREFIX, 0, 0, 0, 0, hWnd, (HMENU)IDC_LBL_SENSOR_STATUS, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Use detected readings", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_SENSOR_USE, NULL, NULL);
-        HWND elevation = CreateWindowExW(0, L"BUTTON", L"Enable sensor access", WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 0, 0, hWnd, (HMENU)IDC_BTN_SENSOR_ELEVATE, NULL, NULL);
-        SendMessageW(elevation, BCM_SETSHIELD, 0, TRUE);
-
-        // Bottom Action Buttons (Flush and Proportional)
-        CreateWindowExW(0, L"BUTTON", L"Reset to defaults", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 16, 412, 95, 34, hWnd, (HMENU)IDC_BTN_DEFAULTS, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Apply", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 198, 412, 88, 34, hWnd, (HMENU)IDC_BTN_APPLY, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 294, 412, 88, 34, hWnd, (HMENU)IDC_BTN_CANCEL, NULL, NULL);
-        CreateWindowExW(0, L"BUTTON", L"Save and close", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 390, 412, 116, 34, hWnd, (HMENU)IDC_BTN_SAVE, NULL, NULL);
-
-        SetSettingsFonts(hWnd);
-        LayoutSettingsControls(hWnd);
+        ui::FitWindow(hWnd, 824, 560);
+        style.SetTheme(hWnd, g_settingsThemeMode);
+        CreateControls(hWnd);
+        LayoutSettingsControls(hWnd, ui::WindowDpi(hWnd));
+        HWND hComboDrive = GetDlgItem(hWnd, IDC_COMBO_DRIVE);
+        HWND hComboNetU = GetDlgItem(hWnd, IDC_COMBO_NETUNIT);
+        HWND hComboAlign = GetDlgItem(hWnd, IDC_COMBO_ALIGN);
+        HWND hComboFont = GetDlgItem(hWnd, IDC_COMBO_FONT);
+        HWND hComboWeight = GetDlgItem(hWnd, IDC_COMBO_FONTWEIGHT);
+        HWND hComboTheme = GetDlgItem(hWnd, IDC_COMBO_THEME);
+        HWND hComboSettingsTheme = GetDlgItem(hWnd, IDC_COMBO_SETTINGSTHEME);
 
         // Load values into controls
         CheckDlgButton(hWnd, IDC_CHK_NET, g_config.showNet ? BST_CHECKED : BST_UNCHECKED);
@@ -803,240 +753,82 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
         if (LOWORD(wParam) != WA_INACTIVE) {
             RefreshAutostartControls(hWnd, !s_autostartCheckboxDirty);
         }
-        break;
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
 
     case WM_DPICHANGED: {
-        s_dpi = HIWORD(wParam);
-        RECT* suggested = (RECT*)lParam;
-        SetWindowPos(hWnd, NULL, suggested->left, suggested->top,
-                     suggested->right - suggested->left, suggested->bottom - suggested->top,
+        RECT rect = *reinterpret_cast<RECT*>(lParam);
+        SetWindowPos(hWnd, NULL, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
-        SetSettingsFonts(hWnd);
-        LayoutSettingsControls(hWnd);
-        InvalidateRect(hWnd, NULL, TRUE);
+        LayoutSettingsControls(hWnd, HIWORD(wParam));
         return 0;
     }
-
-    case WM_ERASEBKGND: {
-        HDC hdc = (HDC)wParam;
-        RECT rc;
-        GetClientRect(hWnd, &rc);
-        FillRect(hdc, &rc, hBgBrush);
-        return 1;
-    }
-
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hWnd, &ps);
+    case WM_THEMECHANGED:
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
+        style.SetTheme(hWnd, g_settingsThemeMode);
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
+    case WM_ERASEBKGND:
+        return TRUE;
+    case WM_LBUTTONDOWN: {
         RECT client;
         GetClientRect(hWnd, &client);
-        RECT sidebar = { 0, 0, Px(180), client.bottom };
-        FillRect(hdc, &sidebar, hCardBrush);
-
-        HPEN oldPen = (HPEN)SelectObject(hdc, hCardBorderPen);
-        MoveToEx(hdc, Px(180), 0, NULL);
-        LineTo(hdc, Px(180), client.bottom);
-        MoveToEx(hdc, Px(14), Px(91), NULL);
-        LineTo(hdc, Px(166), Px(91));
-        MoveToEx(hdc, Px(202), Px(105), NULL);
-        LineTo(hdc, client.right - Px(20), Px(105));
-        MoveToEx(hdc, Px(202), client.bottom - Px(70), NULL);
-        LineTo(hdc, client.right - Px(20), client.bottom - Px(70));
-        SelectObject(hdc, oldPen);
-
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, s_colTextPrimary);
-        HFONT oldFont = (HFONT)SelectObject(hdc, hFontBtn);
-        RECT brand = { Px(22), Px(28), Px(168), Px(52) };
-        DrawTextW(hdc, L"TaskbarMonitor", -1, &brand, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-        SetTextColor(hdc, s_colTextSecondary);
-        SelectObject(hdc, hFontBody);
-        RECT caption = { Px(22), Px(55), Px(168), Px(80) };
-        DrawTextW(hdc, L"Settings", -1, &caption, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(hdc, oldFont);
-        DrawFontPreview(hWnd, hdc);
-
+        for (const auto& row : rows) {
+            if (row.page != g_currentTab || !IsNumberField(row.id)) continue;
+            RECT box = NumberBox(client.right - Px(28), row);
+            if (PtInRect(&box, {LOWORD(lParam), HIWORD(lParam)})) {
+                SetFocus(GetDlgItem(hWnd, row.id));
+                SendDlgItemMessageW(hWnd, row.id, EM_SETSEL, 0, -1);
+                return 0;
+            }
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hWnd, &ps);
+        DrawPage(hWnd, dc);
         EndPaint(hWnd, &ps);
         return 0;
     }
-
+    case WM_PRINTCLIENT:
+        DrawPage(hWnd, (HDC)wParam);
+        return 0;
     case WM_CTLCOLORSTATIC: {
-        HDC hdcStatic = (HDC)wParam;
-        SetBkMode(hdcStatic, TRANSPARENT);
         int id = GetDlgCtrlID((HWND)lParam);
-        bool secondary = id == IDC_PAGE_DESCRIPTION || id == IDC_LBL_METRIC_NOTE ||
-                         id == IDC_LBL_LAYOUT_NOTE || id == IDC_LBL_TYPE_NOTE ||
-                         id == IDC_LBL_COLOR_NOTE || id == IDC_LBL_SENSOR_NOTE ||
-                         id == IDC_LBL_AUTOSTART_STATUS;
-        SetTextColor(hdcStatic, secondary ? s_colTextSecondary : s_colTextPrimary);
-        SetBkColor(hdcStatic, s_colWindowBg);
-        return (LRESULT)hBgBrush;
+        bool note = id == IDC_PAGE_DESCRIPTION || id == IDC_LBL_AUTOSTART_STATUS ||
+                    (id >= IDC_LBL_METRIC_NOTE && id <= IDC_LBL_SENSOR_NOTE && id != IDC_LBL_TYPE_NOTE);
+        bool card = id == IDC_LBL_SENSOR_STATUS || id == IDC_LBL_AUTOSTART_STATUS ||
+                    (id >= IDC_LBL_DRIVE && id <= IDC_LBL_SETTINGSTHEME);
+        return ui::Background((HDC)wParam, card ? style.card : style.window, note ? style.secondary : style.text);
     }
-
-    case WM_CTLCOLORBTN: {
-        HDC hdcBtn = (HDC)wParam;
-        SetBkMode(hdcBtn, TRANSPARENT);
-        SetTextColor(hdcBtn, s_colTextPrimary);
-        return (LRESULT)hBgBrush;
-    }
-
     case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORLISTBOX: {
-        HDC hdcEdit = (HDC)wParam;
-        SetTextColor(hdcEdit, s_colTextPrimary);
-        SetBkColor(hdcEdit, s_colControlBg);
-        return (LRESULT)hControlBrush;
-    }
-
-    case WM_DRAWITEM: {
-        LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lParam;
-
-        // Navigation follows the settings pages, without a second row of tabs.
-        if (dis->CtlID >= IDC_TAB_0 && dis->CtlID <= IDC_TAB_5) {
-            int tabIndex = dis->CtlID - IDC_TAB_BTN_BASE;
-            bool isSelected = (g_currentTab == tabIndex);
-            FillRect(dis->hDC, &dis->rcItem, hCardBrush);
-            if (isSelected) {
-                FillRect(dis->hDC, &dis->rcItem, hControlBrush);
-                RECT bar = { dis->rcItem.left, dis->rcItem.top + Px(7),
-                             dis->rcItem.left + Px(3), dis->rcItem.bottom - Px(7) };
-                HBRUSH accent = CreateSolidBrush(s_colAccent);
-                FillRect(dis->hDC, &bar, accent);
-                DeleteObject(accent);
-            }
-
-            SetBkMode(dis->hDC, TRANSPARENT);
-            SetTextColor(dis->hDC, isSelected ? s_colTextPrimary : s_colTextSecondary);
-            SelectObject(dis->hDC, isSelected ? hFontBtn : hFontTab);
-
-            wchar_t tabText[64];
-            GetWindowTextW(dis->hwndItem, tabText, 64);
-            RECT label = dis->rcItem;
-            label.left += Px(18);
-            DrawTextW(dis->hDC, tabText, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            if (dis->itemState & ODS_FOCUS) {
-                RECT focus = dis->rcItem;
-                InflateRect(&focus, -Px(4), -Px(4));
-                DrawFocusRect(dis->hDC, &focus);
-            }
-            return TRUE;
-        }
-
-        // Persistent actions stay in the footer on every page.
-        if (dis->CtlID == IDC_BTN_SAVE) {
-            bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
-            COLORREF btnFill = isPressed
-                ? RGB((GetRValue(s_colAccent) * 4) / 5, (GetGValue(s_colAccent) * 4) / 5, (GetBValue(s_colAccent) * 4) / 5)
-                : s_colAccent;
-
-            HBRUSH btnBrush = CreateSolidBrush(btnFill);
-            HPEN btnPen = CreatePen(PS_SOLID, 1, btnFill);
-            HGDIOBJ oBrush = SelectObject(dis->hDC, btnBrush);
-            HGDIOBJ oPen = SelectObject(dis->hDC, btnPen);
-            RoundRect(dis->hDC, dis->rcItem.left, dis->rcItem.top, dis->rcItem.right, dis->rcItem.bottom, Px(6), Px(6));
-            SelectObject(dis->hDC, oBrush);
-            SelectObject(dis->hDC, oPen);
-            DeleteObject(btnBrush);
-            DeleteObject(btnPen);
-
-            double lum = (0.299 * GetRValue(s_colAccent) + 0.587 * GetGValue(s_colAccent) + 0.114 * GetBValue(s_colAccent)) / 255.0;
-            COLORREF txtCol = (lum > 0.6) ? RGB(0, 0, 0) : RGB(255, 255, 255);
-
-            SetBkMode(dis->hDC, TRANSPARENT);
-            SetTextColor(dis->hDC, txtCol);
-            SelectObject(dis->hDC, hFontBtn);
-            DrawTextW(dis->hDC, L"Save and close", -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            if (dis->itemState & ODS_FOCUS) {
-                RECT focus = dis->rcItem;
-                InflateRect(&focus, -3, -3);
-                DrawFocusRect(dis->hDC, &focus);
-            }
-            return TRUE;
-        } else if (dis->CtlID == IDC_BTN_APPLY || dis->CtlID == IDC_BTN_CANCEL || dis->CtlID == IDC_BTN_DEFAULTS) {
-            bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
-            COLORREF btnFill = isPressed
-                ? s_colBorder : s_colControlBg;
-
-            HBRUSH btnBrush = CreateSolidBrush(btnFill);
-            HPEN borderPen = CreatePen(PS_SOLID, 1, s_colBorder);
-            HGDIOBJ oBrush = SelectObject(dis->hDC, btnBrush);
-            HGDIOBJ oPen = SelectObject(dis->hDC, borderPen);
-            RoundRect(dis->hDC, dis->rcItem.left, dis->rcItem.top, dis->rcItem.right, dis->rcItem.bottom, Px(6), Px(6));
-            SelectObject(dis->hDC, oBrush);
-            SelectObject(dis->hDC, oPen);
-            DeleteObject(btnBrush);
-            DeleteObject(borderPen);
-
-            SetBkMode(dis->hDC, TRANSPARENT);
-            SetTextColor(dis->hDC, s_colTextPrimary);
-            SelectObject(dis->hDC, hFontBtn);
-            const wchar_t* btnLbl = (dis->CtlID == IDC_BTN_APPLY) ? L"Apply" : ((dis->CtlID == IDC_BTN_CANCEL) ? L"Cancel" : L"Reset to defaults");
-            DrawTextW(dis->hDC, btnLbl, -1, &dis->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            if (dis->itemState & ODS_FOCUS) {
-                RECT focus = dis->rcItem;
-                InflateRect(&focus, -3, -3);
-                DrawFocusRect(dis->hDC, &focus);
-            }
-            return TRUE;
-        }
-
-        // Swatches remain useful when custom colors are selected.
-        if (dis->CtlID >= IDC_BTN_COL_LABEL && dis->CtlID <= IDC_BTN_COL_BG) {
-            COLORREF c = RGB(0, 0, 0);
-            const wchar_t* lbl = L"Color";
-            switch (dis->CtlID) {
-                case IDC_BTN_COL_LABEL: c = s_colLabel; lbl = L"Labels"; break;
-                case IDC_BTN_COL_VALUE: c = s_colValue; lbl = L"Values"; break;
-                case IDC_BTN_COL_UP:    c = s_colNetUp; lbl = L"Upload (▲)"; break;
-                case IDC_BTN_COL_DOWN:  c = s_colNetDown; lbl = L"Download (▼)"; break;
-                case IDC_BTN_COL_DIV:   c = s_colDivider; lbl = L"Dividers"; break;
-                case IDC_BTN_COL_BG:    c = s_colBg; lbl = L"Background"; break;
-            }
-
-            bool isPressed = (dis->itemState & ODS_SELECTED) != 0;
-            COLORREF btnFill = isPressed ? s_colControlBg : s_colWindowBg;
-
-            HBRUSH cardBrush = CreateSolidBrush(btnFill);
-            HPEN cardBorder = CreatePen(PS_SOLID, 1, s_colBorder);
-            HGDIOBJ oB = SelectObject(dis->hDC, cardBrush);
-            HGDIOBJ oP = SelectObject(dis->hDC, cardBorder);
-            Rectangle(dis->hDC, dis->rcItem.left, dis->rcItem.top, dis->rcItem.right, dis->rcItem.bottom);
-            SelectObject(dis->hDC, oB);
-            SelectObject(dis->hDC, oP);
-            DeleteObject(cardBrush);
-            DeleteObject(cardBorder);
-
-            int swatchSize = Px(18);
-            int swatchX = dis->rcItem.left + Px(11);
-            int swatchY = dis->rcItem.top + (dis->rcItem.bottom - dis->rcItem.top - swatchSize) / 2;
-            HBRUSH swatchBrush = CreateSolidBrush(c);
-            HPEN swatchPen = CreatePen(PS_SOLID, 1, s_colBorder);
-            HGDIOBJ oSB = SelectObject(dis->hDC, swatchBrush);
-            HGDIOBJ oSP = SelectObject(dis->hDC, swatchPen);
-            Rectangle(dis->hDC, swatchX, swatchY, swatchX + swatchSize, swatchY + swatchSize);
-            SelectObject(dis->hDC, oSB);
-            SelectObject(dis->hDC, oSP);
-            DeleteObject(swatchBrush);
-            DeleteObject(swatchPen);
-
-            RECT textRc = dis->rcItem;
-            textRc.left = swatchX + swatchSize + Px(11);
-            SetBkMode(dis->hDC, TRANSPARENT);
-            SetTextColor(dis->hDC, (dis->itemState & ODS_DISABLED) ? s_colTextSecondary : s_colTextPrimary);
-            SelectObject(dis->hDC, hFontBtn);
-            DrawTextW(dis->hDC, lbl, -1, &textRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            if (dis->itemState & ODS_FOCUS) {
-                RECT focus = dis->rcItem;
-                InflateRect(&focus, -3, -3);
-                DrawFocusRect(dis->hDC, &focus);
-            }
-            return TRUE;
+    case WM_CTLCOLORLISTBOX:
+        return ui::Background((HDC)wParam, style.control, style.text);
+    case WM_NOTIFY: {
+        auto* hdr = (NMHDR*)lParam;
+        if (hdr->code == NM_CUSTOMDRAW && ((NMCUSTOMDRAW*)hdr)->dwDrawStage == CDDS_PREPAINT) {
+            DrawButton(*(NMCUSTOMDRAW*)hdr);
+            return CDRF_SKIPDEFAULT;
         }
         break;
     }
+    case WM_MEASUREITEM:
+        ((MEASUREITEMSTRUCT*)lParam)->itemHeight = Px(32);
+        return TRUE;
+    case WM_DRAWITEM:
+        DrawOption(*(DRAWITEMSTRUCT*)lParam);
+        return TRUE;
 
     case WM_COMMAND: {
         int id = LOWORD(wParam);
+        if (IsNumberField(id) && (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS)) {
+            InvalidateRect(hWnd, NULL, FALSE);
+            return 0;
+        }
+        if (HIWORD(wParam) == CBN_SELCHANGE || HIWORD(wParam) == CBN_CLOSEUP ||
+            HIWORD(wParam) == CBN_SETFOCUS || HIWORD(wParam) == CBN_KILLFOCUS)
+            InvalidateRect((HWND)lParam, NULL, FALSE);
 
         if (id == IDC_CHK_AUTOSTART && HIWORD(wParam) == BN_CLICKED) {
             s_autostartCheckboxDirty = true;
@@ -1044,7 +836,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
 
-        if (id >= IDC_TAB_0 && id <= IDC_TAB_5) {
+        if (id >= IDC_TAB_0 && id <= IDC_TAB_5 && HIWORD(wParam) == BN_CLICKED) {
             ShowTabControls(hWnd, id - IDC_TAB_BTN_BASE);
             return 0;
         }
@@ -1057,7 +849,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         if (id == IDC_BTN_SENSOR_TEST || id == IDC_BTN_SENSOR_USE) {
-        if (id == IDC_BTN_SENSOR_TEST) {
+            if (id == IDC_BTN_SENSOR_TEST) {
                 s_sensorCheckPending = RequestHardwareSensorRefresh();
                 UpdateSensorStatus(hWnd);
             } else {
@@ -1080,11 +872,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
 
         if (id == IDC_COMBO_SETTINGSTHEME && HIWORD(wParam) == CBN_SELCHANGE) {
             g_settingsThemeMode = (int)SendMessageW(GetDlgItem(hWnd, IDC_COMBO_SETTINGSTHEME), CB_GETCURSEL, 0, 0);
-            UpdateSettingsTheme(hWnd);
-            return 0;
-        }
-        if (id == IDC_COMBO_SETTINGSTHEME && HIWORD(wParam) == CBN_CLOSEUP) {
-            RefreshComboThemes(hWnd);
+            style.SetTheme(hWnd, g_settingsThemeMode);
             return 0;
         }
 
@@ -1097,8 +885,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
              (HIWORD(wParam) == CBN_SELCHANGE || HIWORD(wParam) == CBN_EDITCHANGE)) ||
             (id == IDC_COMBO_FONTWEIGHT && HIWORD(wParam) == CBN_SELCHANGE) ||
             (id == IDC_EDIT_FONTSIZE && HIWORD(wParam) == EN_CHANGE)) {
-            RECT preview = { Px(216), Px(368), Px(688), Px(458) };
-            InvalidateRect(hWnd, &preview, TRUE);
+            InvalidateRect(hWnd, NULL, FALSE);
             return 0;
         }
 
@@ -1119,7 +906,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
             if (g_hSettingsWnd) {
                 g_settingsThemeMode = 0;
                 SendMessageW(GetDlgItem(g_hSettingsWnd, IDC_COMBO_SETTINGSTHEME), CB_SETCURSEL, 0, 0);
-                UpdateSettingsTheme(g_hSettingsWnd);
+                style.SetTheme(g_hSettingsWnd, g_settingsThemeMode);
             }
         } else if (id == IDC_BTN_APPLY) {
             ApplyCurrentSettings(hWnd);
@@ -1136,14 +923,9 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
         break;
 
     case WM_DESTROY:
-        if (hFontTitle) DeleteObject(hFontTitle);
-        if (hFontBody) DeleteObject(hFontBody);
-        if (hFontBtn) DeleteObject(hFontBtn);
-        if (hFontTab) DeleteObject(hFontTab);
-        if (hBgBrush) DeleteObject(hBgBrush);
-        if (hCardBrush) DeleteObject(hCardBrush);
-        if (hControlBrush) DeleteObject(hControlBrush);
-        if (hCardBorderPen) DeleteObject(hCardBorderPen);
+        if (s_logo) DestroyIcon(s_logo);
+        s_logo = nullptr;
+        style.ClearFonts();
         s_autostartCheckboxDirty = false;
         s_autostartStatusAtOpen = AUTOSTART_UNAVAILABLE;
         g_hSettingsWnd = NULL;
@@ -1160,6 +942,7 @@ void OpenSettingsWindow(HINSTANCE hInstance, HWND hParentWnd) {
 
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
         RefreshAutostartControls(g_hSettingsWnd, !s_autostartCheckboxDirty);
+        if (IsIconic(g_hSettingsWnd)) ShowWindow(g_hSettingsWnd, SW_RESTORE);
         SetForegroundWindow(g_hSettingsWnd);
         return;
     }
@@ -1178,25 +961,9 @@ void OpenSettingsWindow(HINSTANCE hInstance, HWND hParentWnd) {
                                    GetSystemMetrics(SM_CYSMICON), LR_SHARED);
     RegisterClassExW(&swc);
 
-    HDC screen = GetDC(NULL);
-    s_dpi = screen ? (UINT)GetDeviceCaps(screen, LOGPIXELSX) : 96;
-    if (screen) ReleaseDC(NULL, screen);
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT frame = { 0, 0, Px(760), Px(560) };
-    AdjustWindowRectEx(&frame, style, FALSE, 0);
-    int winW = frame.right - frame.left;
-    int winH = frame.bottom - frame.top;
-    int posX = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
-    int posY = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
-
-    g_hSettingsWnd = CreateWindowExW(
-        0,
-        swc.lpszClassName,
-        L"TaskbarMonitor Settings",
-        style,
-        posX, posY, winW, winH,
-        NULL, NULL, hInstance, NULL
-    );
+    g_hSettingsWnd = CreateWindowExW(0, swc.lpszClassName, L"TaskbarMonitor Settings",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+        0, 0, 824, 560, NULL, NULL, hInstance, NULL);
     if (!g_hSettingsWnd) return;
     // Show explicitly. WS_VISIBLE in the creation style is not honoured when
     // the process was started hidden, and an unshown settings window cannot

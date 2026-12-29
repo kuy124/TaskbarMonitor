@@ -3,6 +3,11 @@
 #include "GpuUsage.h"
 #include "SettingsWindow.h"
 #include "StartupDialog.h"
+#include "License.h"
+#include "Resource.h"
+#include "Renderer.h"
+#include "Theme.h"
+#include "WindowsUI.h"
 #include "TaskbarSync.h"
 #include "Elevation.h"
 #include <atomic>
@@ -67,9 +72,17 @@ static HardwareSensorStatus FakeHardwareRead() {
     return status;
 }
 static void FakeHardwareClose() {}
+static BOOL FakeSystemTimes(FILETIME* idle, FILETIME* kernel, FILETIME* user) {
+    // Kernel time includes idle time. Equal deltas give 50% CPU on every sample.
+    static DWORD tick = 0;
+    *idle = *kernel = *user = FILETIME{++tick, 0};
+    return TRUE;
+}
+#define GetSystemTimes FakeSystemTimes
 #define ReadHardwareTemperatures FakeHardwareRead
 #define CloseHardwareSensors FakeHardwareClose
 #include "../src/Metrics.cpp"
+#undef GetSystemTimes
 #undef ReadHardwareTemperatures
 #undef CloseHardwareSensors
 
@@ -86,8 +99,25 @@ static HRSRC FakeUpdateResource(HMODULE, LPCWSTR, LPCWSTR) { ++updateResources; 
 HWND g_hWnd = NULL;
 static int elevationRequests = 0;
 static bool driverInstallRequested = false;
+static int trayMenus = 0;
 void SyncWithTaskbar(HWND) {}
 static LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITMENUPOPUP) {
+        HMENU menu = reinterpret_cast<HMENU>(wParam);
+        assert(GetMenuDefaultItem(menu, FALSE, 0) == ID_TRAY_SETTINGS);
+        for (UINT id : {ID_TRAY_SETTINGS, ID_TRAY_TASKMGR, ID_TRAY_REFRESH, ID_TRAY_CLICKTHROUGH, ID_TRAY_EXIT}) {
+            wchar_t name[64];
+            assert(GetMenuStringW(menu, id, name, _countof(name), MF_BYCOMMAND) > 0);
+            assert(bool(GetMenuState(menu, id, MF_BYCOMMAND) & MF_CHECKED) == (id == ID_TRAY_CLICKTHROUGH && trayMenus == 1));
+        }
+        if (trayMenus == 0) {
+            PostMessageW(window, WM_KEYDOWN, VK_DOWN, 0);
+            PostMessageW(window, WM_KEYDOWN, VK_RETURN, 0);
+        } else if (trayMenus == 1) PostMessageW(window, WM_CHAR, 't', 0);
+        else PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+        ++trayMenus;
+        return 0;
+    }
     if (message == WM_REQUEST_ELEVATION) {
         ++elevationRequests;
         driverInstallRequested = wParam != 0;
@@ -116,26 +146,54 @@ static void Click(HWND button) {
 }
 
 static int temperatureAnswer = IDCANCEL, temperatureQuestions = 0;
-static LRESULT CALLBACK AnswerTemperatureQuestion(int code, WPARAM window, LPARAM info) {
+static int licenseAnswer = IDCANCEL, licenseQuestions = 0;
+static LRESULT CALLBACK AnswerFirstRunDialog(int code, WPARAM window, LPARAM info) {
     if (code == HCBT_ACTIVATE) {
         HWND dialog = reinterpret_cast<HWND>(window);
-        if (GetDlgItem(dialog, IDYES) && GetDlgItem(dialog, IDNO)) {
+        if (GetDlgItem(dialog, IDC_LIC_TEXT)) {
+            ++licenseQuestions;
+            HWND edit = GetDlgItem(dialog, IDC_LIC_TEXT);
+            assert(edit && (GetWindowLongPtrW(edit, GWL_STYLE) & ES_READONLY));
+            std::wstring text(GetWindowTextLengthW(edit) + 1, L'\0');
+            GetWindowTextW(edit, text.data(), static_cast<int>(text.size()));
+            assert(text.find(L"MIT LICENSE") != std::wstring::npos);
+            assert(text.find(L"LibreHardwareMonitorLib") != std::wstring::npos);
+            assert(text.find(L"SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED") != std::wstring::npos);
+            for (size_t i = 1; i < text.size(); ++i) assert(text[i] != L'\n' || text[i - 1] == L'\r');
+            SendMessageW(edit, WM_VSCROLL, SB_BOTTOM, 0);
+            assert(SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0) > 0);
+            PostMessageW(dialog, WM_COMMAND, licenseAnswer, 0);
+        } else if (GetDlgItem(dialog, IDYES) && GetDlgItem(dialog, IDNO)) {
             ++temperatureQuestions;
+            assert(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == (g_config.useLibreHardware ? IDYES : IDNO));
             PostMessageW(dialog, WM_COMMAND, temperatureAnswer, 0);
+        } else if (GetDlgItem(dialog, IDC_DIALOG_BODY)) {
+            assert(!IsWindowEnabled(GetDlgItem(dialog, IDOK)));
+            PostMessageW(dialog, WM_CLOSE, 0, 0);
         }
     }
     return CallNextHookEx(NULL, code, window, info);
 }
 
-static void CheckFirstTemperatureChoice() {
+static void CheckFirstRunDialogs() {
     wchar_t path[96];
     swprintf_s(path, L"Software\\TaskbarMonitorChoiceTest-%lu-%llu", GetCurrentProcessId(), GetTickCount64());
     HKEY root;
     DWORD disposition;
     assert(RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &root, &disposition) == ERROR_SUCCESS);
     assert(disposition == REG_CREATED_NEW_KEY && RegOverridePredefKey(HKEY_CURRENT_USER, root) == ERROR_SUCCESS);
-    HHOOK hook = SetWindowsHookExW(WH_CBT, AnswerTemperatureQuestion, NULL, GetCurrentThreadId());
+    HHOOK hook = SetWindowsHookExW(WH_CBT, AnswerFirstRunDialog, NULL, GetCurrentThreadId());
     assert(hook);
+
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    assert(!ShowLicenseDialog(instance) && !IsLicenseAccepted());
+    licenseAnswer = IDOK;
+    assert(ShowLicenseDialog(instance) && IsLicenseAccepted());
+    assert(ShowLicenseDialog(instance) && licenseQuestions == 2);
+    AutostartInfo managed = {};
+    managed.status = AUTOSTART_UNAVAILABLE;
+    managed.isPolicyManaged = true;
+    assert(!ShowAutostartDialog(instance, NULL, managed));
 
     LoadConfig();
     assert(!g_config.temperatureChoiceMade && !g_config.useLibreHardware);
@@ -164,12 +222,105 @@ static void CheckFirstTemperatureChoice() {
     assert(RegDeleteTreeW(HKEY_CURRENT_USER, path) == ERROR_SUCCESS);
 }
 
+static void CheckTaskbarReadings(HINSTANCE instance) {
+    HWND band = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 512, 48, NULL, NULL, instance, NULL);
+    assert(band);
+    HDC screen = GetDC(band), dc = CreateCompatibleDC(screen);
+    HBITMAP bitmap = CreateCompatibleBitmap(screen, 512, 48);
+    HGDIOBJ old = SelectObject(dc, bitmap);
+    g_config.showNet = g_config.showGPU = g_config.showDisk = g_config.showRAM = false;
+    g_config.showCPUTemp = g_config.showGPUTemp = g_config.showBattery = g_config.showUptime = false;
+    g_config.showCPU = true;
+    g_config.themeMode = THEME_CUSTOM;
+    g_config.transparentBg = g_config.autoContrast = false;
+    g_config.colValue = RGB(1, 192, 132);
+    UpdateThemeColors();
+    assert(g_theme.value == g_config.colValue && g_theme.label == g_config.colLabel);
+    RenderOverlay(band, dc);
+    assert(g_curWidth >= 40 && g_curWidth <= 512 && GetPixel(dc, 0, 0) == g_config.colBackground);
+    int top = 48, bottom = -1;
+    for (int y = 0; y < 48; ++y) {
+        for (int x = 0; x < g_curWidth; ++x) {
+            if (GetPixel(dc, x, y) == g_config.colBackground) continue;
+            if (top == 48) top = y;
+            bottom = y;
+            break;
+        }
+    }
+    assert(top < bottom && abs(top + bottom - 47) <= 4);
+    g_config.transparentBg = true;
+    g_config.showGPU = true;
+    RenderOverlay(band, dc);
+    assert(GetPixel(dc, 0, 0) == g_transparentKey);
+    SystemMetrics saved = g_metrics;
+    g_config.showNet = g_config.showBattery = true;
+    RenderOverlay(band, dc);
+    int width = g_curWidth;
+    g_metrics.hasBattery = g_metrics.batteryCharging = true;
+    g_metrics.batteryPercent = g_metrics.cpuUsage = 100;
+    g_metrics.uploadSpeed = 12000000;
+    RenderOverlay(band, dc);
+    assert(g_curWidth == width);
+    g_metrics = saved;
+    g_config.transparentBg = false;
+    g_config.colBackground = g_config.colLabel = RGB(1,1,1);
+    g_config.autoContrast = true;
+    for (auto mode : {THEME_LIGHT, THEME_DARK, THEME_CUSTOM}) {
+        g_config.themeMode = mode;
+        UpdateThemeColors();
+        assert(g_theme.background != g_transparentKey);
+        for (COLORREF text : {g_theme.label, g_theme.value, g_theme.upload, g_theme.download}) {
+            double ratio = (ui::Luminance(text) + .05) / (ui::Luminance(g_theme.background) + .05);
+            assert(ratio >= 4.5 || ratio <= 1 / 4.5);
+        }
+    }
+    SelectObject(dc, old);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    ReleaseDC(band, screen);
+    DestroyWindow(band);
+}
+
 static RECT ChildRect(HWND window, int id) {
     RECT rectangle;
     assert(GetWindowRect(GetDlgItem(window, id), &rectangle));
     MapWindowPoints(NULL, window, reinterpret_cast<LPPOINT>(&rectangle), 2);
     return rectangle;
 }
+
+static void CheckSettingsPages(HWND window, UINT dpi) {
+    RECT client;
+    GetClientRect(window, &client);
+    for (const wchar_t* title : {L"Metrics", L"Position", L"Text", L"Colors", L"System", L"Temperatures"}) {
+        HWND page = FindWindowExW(window, NULL, L"BUTTON", title);
+        assert(page);
+        SendMessageW(page, BM_CLICK, 0, 0);
+        assert(SendMessageW(page, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        int checkedPages = 0;
+        for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            if (!IsWindowVisible(child)) continue;
+            if ((GetWindowLongPtrW(child, GWL_STYLE) & BS_TYPEMASK) == BS_AUTORADIOBUTTON &&
+                SendMessageW(child, BM_GETCHECK, 0, 0) == BST_CHECKED) ++checkedPages;
+            RECT bounds = ChildRect(window, GetDlgCtrlID(child));
+            assert(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= client.right && bounds.bottom <= client.bottom);
+            for (HWND next = GetWindow(child, GW_HWNDNEXT); next; next = GetWindow(next, GW_HWNDNEXT)) {
+                if (!IsWindowVisible(next)) continue;
+                RECT other = ChildRect(window, GetDlgCtrlID(next)), overlap;
+                assert(!IntersectRect(&overlap, &bounds, &other));
+            }
+        }
+        assert(checkedPages == 1);
+        if (IsWindowVisible(GetDlgItem(window, IDC_CHK_NET))) {
+            RECT box = ChildRect(window, IDC_CHK_NET);
+            assert(box.bottom - box.top >= MulDiv(32, dpi, 96));
+            UINT before = IsDlgButtonChecked(window, IDC_CHK_NET);
+            SendDlgItemMessageW(window, IDC_CHK_NET, BM_CLICK, 0, 0);
+            assert(IsDlgButtonChecked(window, IDC_CHK_NET) != before);
+            CheckDlgButton(window, IDC_CHK_NET, before);
+        }
+    }
+}
+
 static void CheckTemperatureLayout(HWND window, UINT dpi) {
     RECT client;
     GetClientRect(window, &client);
@@ -293,17 +444,31 @@ int main(int argc, char** argv) {
     HDESK desktop = CreateDesktopW(desktopName, NULL, NULL, 0, GENERIC_ALL, NULL);
     assert(desktop && SetThreadDesktop(desktop));
     MonitorConfig testConfig = g_config;
-    CheckFirstTemperatureChoice();
+    CheckFirstRunDialogs();
+    CheckTaskbarReadings(GetModuleHandleW(NULL));
     g_config = testConfig;
+    UpdateThemeColors();
     WNDCLASSW wc = {};
     wc.lpfnWndProc = HostProc;
     wc.hInstance = GetModuleHandleW(NULL);
     wc.lpszClassName = L"MetricsCheckHost";
     assert(RegisterClassW(&wc));
     HWND host = CreateWindowW(wc.lpszClassName, L"", 0, 0, 0, 1, 1, NULL, NULL, wc.hInstance, NULL);
-    assert(host && InitMetrics(host) && InitMetrics(host));
+    assert(host);
+    assert(ui::ShowTrayMenu(host, {40, 300}, THEME_DARK, false) == ID_TRAY_SETTINGS);
+    assert(ui::ShowTrayMenu(host, {40, 300}, THEME_LIGHT, true) == ID_TRAY_TASKMGR);
+    assert(ui::ShowTrayMenu(host, {40, 300}, THEME_AUTO, false) == 0 && trayMenus == 3);
+    assert(InitMetrics(host) && InitMetrics(host));
     OpenSettingsWindow(wc.hInstance, host);
     assert(g_hSettingsWnd);
+    HWND metrics = FindWindowExW(g_hSettingsWnd, NULL, L"BUTTON", L"Metrics");
+    HWND position = FindWindowExW(g_hSettingsWnd, NULL, L"BUTTON", L"Position");
+    assert(metrics && position);
+    SetFocus(metrics);
+    MSG key = {metrics, WM_KEYDOWN, VK_DOWN};
+    assert(IsDialogMessageW(g_hSettingsWnd, &key));
+    assert(GetFocus() == position && IsWindowVisible(GetDlgItem(g_hSettingsWnd, IDC_EDIT_OFFSETX)));
+    assert(GetNextDlgTabItem(g_hSettingsWnd, position, FALSE) == GetDlgItem(g_hSettingsWnd, IDC_COMBO_ALIGN));
     Click(FindWindowExW(g_hSettingsWnd, NULL, L"BUTTON", L"Temperatures"));
     HWND refresh = FindWindowExW(g_hSettingsWnd, NULL, L"BUTTON", L"Refresh sensors");
     HWND use = FindWindowExW(g_hSettingsWnd, NULL, L"BUTTON", L"Use detected readings");
@@ -343,6 +508,7 @@ int main(int argc, char** argv) {
         suggested.right = suggested.left + MulDiv(760, dpi, 96) + frameWidth;
         suggested.bottom = suggested.top + MulDiv(560, dpi, 96) + frameHeight;
         SendMessageW(g_hSettingsWnd, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+        CheckSettingsPages(g_hSettingsWnd, dpi);
         CheckTemperatureLayout(g_hSettingsWnd, dpi);
     }
     sensorScenario = 1;
@@ -357,7 +523,7 @@ int main(int argc, char** argv) {
     sensorScenario = 2;
     assert(RequestHardwareSensorRefresh());
     WaitFor([&] { return GetHardwareSensorStatus().checked && GetHardwareSensorStatus().temperatures.cpu < 0 && GetLatestMetrics().cpuTempEstimated; });
-    assert(GetLatestMetrics().cpuTemp < 90); // Missing CPU data cannot reuse a stale measured 93 C.
+    assert(GetLatestMetrics().cpuTemp == 70); // 50% load, without blending in the stale measured 93 C.
     RefreshHardwareSensorStatus();
     GetDlgItemTextW(g_hSettingsWnd, 1126, text, _countof(text));
     assert(wcsstr(text, L"N/A") && wcsstr(text, L"sensor unavailable"));

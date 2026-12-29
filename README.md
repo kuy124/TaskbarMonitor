@@ -1,40 +1,61 @@
-# TaskbarMonitor
+# <img src="assets/logo.svg" alt="" width="36" height="36"> TaskbarMonitor
 
-<img src="assets/logo.svg" alt="TaskbarMonitor logo" width="64" height="64">
+See upload and download speeds, CPU and GPU usage and temperatures, memory, disk activity, free space, battery, and uptime in the Windows taskbar.
 
-See network speeds, CPU and GPU usage and temperatures, memory, disk space, battery, and uptime right in the Windows taskbar.
+**[Download TaskbarMonitor for Windows](https://github.com/kuy124/TaskbarMonitor/releases/latest)** · [Screenshots](#screenshots) · [Temperature setup](#cpu-and-gpu-temperatures)
 
-**[Download TaskbarMonitor for Windows](https://github.com/kuy124/TaskbarMonitor/releases/latest)**
-
-![TaskbarMonitor's two rows of readings: network speeds, CPU and GPU usage and temperatures, RAM, disk, battery, and uptime](screenshots/taskbar.png)
+| Light taskbar | Dark taskbar |
+| :---: | :---: |
+| ![Two rows of example readings on a light taskbar](screenshots/taskbar.png) | ![The same readings on a dark taskbar](screenshots/taskbar-dark.png) |
 
 ## Quick start
 
-1. Download the ZIP under **Assets**, extract it, and run `TaskbarMonitor.exe`.
-2. When prompted, choose whether to start with Windows and use measured temperatures.
-3. Double-click the tray icon to open **Settings**. If it’s hidden, look under the arrow beside the clock. Pick the readings you want under **Metrics**, then click **Apply**.
+1. Download the `TaskbarMonitor` ZIP under **Assets**, extract it, and run `TaskbarMonitor.exe`.
+2. Choose whether to start with Windows. For temperatures, select **Use sensors**, **Use estimates**, or **Decide later**.
+3. Double-click the tray icon to open **Settings**. If it’s hidden, look under the arrow beside the clock. Choose your readings under **Metrics**, then click **Apply**.
 
-![Metrics settings with checkboxes for each reading, a drive selector, and network speed units](screenshots/settings.png)
+<details>
+<summary>Setup screenshots: license, startup, temperature options, and sensor access</summary>
 
-## Customize the taskbar
+| Light | Dark |
+| :---: | :---: |
+| ![License agreement in light mode](screenshots/license.png) | ![License agreement in dark mode](screenshots/license-dark.png) |
+| ![Choice to start with Windows in light mode](screenshots/startup.png) | ![Choice to start with Windows in dark mode](screenshots/startup-dark.png) |
+| ![Sensor, estimate, and decide later options in light mode](screenshots/temperature-choice.png) | ![Sensor, estimate, and decide later options in dark mode](screenshots/temperature-choice-dark.png) |
+| ![Sensor access prompt in light mode](screenshots/sensor-access.png) | ![Sensor access prompt in dark mode](screenshots/sensor-access-dark.png) |
 
-- **Position:** Move the monitor to the left, center, or next to the system tray. Choose **Custom coordinates** to fine-tune placement, and adjust spacing and dividers here too.
-- **Text and Colors:** Pick a font, change the colors, or use a transparent background.
-- **System:** Change **Start with Windows** and **Check for updates automatically**.
+</details>
 
-![Position settings with alignment, horizontal offset, vertical nudge, spacing, and divider controls](screenshots/position.png)
+## Screenshots
+
+The taskbar and Settings can follow Windows or use different themes. Choose **Colors → Monitor palette** for the taskbar and **System → Settings theme** for Settings and the tray menu. Select a screenshot to see it at full size.
+
+| Settings | Light | Dark |
+| :--- | :---: | :---: |
+| **Metrics** | ![Choose readings, drive, and network units](screenshots/settings.png) | ![Metrics in dark mode](screenshots/settings-dark.png) |
+| **Position** | ![Adjust alignment, offsets, spacing, and dividers](screenshots/position.png) | ![Position in dark mode](screenshots/position-dark.png) |
+| **Text** | ![Preview the taskbar font, size, and weight](screenshots/text.png) | ![Text preview in dark mode](screenshots/text-dark.png) |
+| **Colors** | ![Follow Windows with a transparent background and automatic contrast](screenshots/colors.png) | ![Custom palette with six editable color swatches](screenshots/colors-dark.png) |
+| **System** | ![Set the refresh interval, theme, startup, click-through, and updates](screenshots/system.png) | ![System settings in dark mode](screenshots/system-dark.png) |
+| **Temperatures** | ![Example CPU and GPU readings and their sensor sources](screenshots/temperatures.png) | ![Temperatures in dark mode](screenshots/temperatures-dark.png) |
+
+Right-click the tray icon to open **Task Manager**, refresh the theme, or toggle **Click-through mode**. With click-through on, clicks on the readings go to the taskbar underneath. You can still open Settings from the tray icon.
+
+| Light tray menu | Dark tray menu |
+| :---: | :---: |
+| ![Tray menu with click-through off](screenshots/tray-menu.png) | ![Tray menu with click-through on](screenshots/tray-menu-dark.png) |
 
 ## CPU and GPU temperatures
 
-If you skipped measured temperatures at setup, check **Use built-in hardware sensors** in **Settings → Temperatures** and click **Apply**. Choose **Refresh sensors** to check for readings, then **Use detected readings** to show them on the taskbar.
+The screenshots show example readings. Available sensors depend on your hardware. A `~` before a temperature means TaskbarMonitor estimated it from CPU or GPU activity.
 
-A `~` means the temperature is estimated. If a sensor shows `N/A`, try **Enable sensor access** or **Install sensor driver** if offered. Windows may ask for administrator permission.
+To switch to measured temperatures, open **Settings → Temperatures**, turn on **Use built-in hardware sensors**, and click **Apply**. Choose **Refresh sensors**, then **Use detected readings** to show them on the taskbar.
 
-![Temperatures settings with example CPU and GPU readings, their sensor sources, and the Refresh sensors button](screenshots/temperatures.png)
+If a sensor shows `N/A`, try **Enable sensor access** or **Install sensor driver** if offered. Windows may ask for administrator permission.
 
-*Example readings. Available sensors depend on your hardware.*
+## Remove TaskbarMonitor
 
-To remove TaskbarMonitor, turn off **Start with Windows**, choose **Exit Monitor** from the tray menu, and delete the extracted app folder.
+Turn off **Start with Windows** under **Settings → System**, choose **Exit Monitor** from the tray menu, and delete the extracted app folder.
 
 <details>
 <summary>Build from source</summary>

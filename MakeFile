@@ -1,10 +1,11 @@
 CXX = g++
 RC = windres
 CXXFLAGS = -O3 -mwindows -municode -Wall -Wextra -std=c++17 -Isrc
-LDFLAGS = -static -liphlpapi -lgdi32 -ldwmapi -lpdh -lpsapi -lshell32 -lcomctl32 -lcomdlg32 -lole32 -loleaut32 -luiautomationcore -luuid -lwbemuuid
+LDFLAGS = -static -liphlpapi -lgdi32 -lgdiplus -ldwmapi -lpdh -lpsapi -lshell32 -lcomctl32 -lcomdlg32 -lole32 -loleaut32 -luiautomationcore -luuid -lwbemuuid
 
 SRCS = src/Config.cpp \
        src/Theme.cpp \
+       src/WindowsUI.cpp \
        src/Metrics.cpp \
        src/HardwareSensors.cpp \
        src/Renderer.cpp \

@@ -11,6 +11,7 @@
 #include "Resource.h"
 #include "Updater.h"
 #include "Elevation.h"
+#include "WindowsUI.h"
 
 HWND g_hWnd = NULL;
 static HWND g_hHostWnd = NULL;
@@ -19,6 +20,13 @@ static bool g_deferredTemperatureChoice = false;
 static SensorAccessRequest g_sensorAccessRequest = SensorAccessRequest::None;
 UINT g_uTaskbarCreatedMsg = 0;
 NOTIFYICONDATAW g_nid = { sizeof(NOTIFYICONDATAW) };
+
+static void AddTrayIcon() {
+    if (Shell_NotifyIconW(NIM_ADD, &g_nid)) {
+        g_nid.uVersion = NOTIFYICON_VERSION_4;
+        if (!Shell_NotifyIconW(NIM_SETVERSION, &g_nid)) g_nid.uVersion = 0;
+    }
+}
 
 static void CreateMonitorWindow(HINSTANCE hInstance);
 static void RefreshTrayTooltip();
@@ -58,7 +66,7 @@ static void RecoverMonitorWindow() {
 
 static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == g_uTaskbarCreatedMsg) {
-        Shell_NotifyIconW(NIM_ADD, &g_nid);
+        AddTrayIcon();
         RecoverMonitorWindow();
         if (g_hWnd) {
             g_hTaskbar = FindWindowW(L"Shell_TrayWnd", NULL);
@@ -91,6 +99,13 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
             CompleteSensorAccessRequest(g_sensorAccessRequest, hWnd, status, missingCpu, missingGpu);
         }
         return 0;
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
+        // Shell broadcasts only reach top-level windows once the band is attached.
+        if (g_hWnd && (GetWindowLongPtrW(g_hWnd, GWL_STYLE) & WS_CHILD))
+            SendMessageW(g_hWnd, msg, wParam, lParam);
+        break;
     case WM_TRAYICON:
         RecoverMonitorWindow();
         if (g_hWnd) SendMessageW(g_hWnd, msg, wParam, lParam);
@@ -106,9 +121,8 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         CloseSettingsWindow();
         PostQuitMessage(0);
         return 0;
-    default:
-        return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
+    return DefWindowProcW(hWnd, msg, wParam, lParam);
 }
 
 static void RefreshTrayTooltip() {
@@ -156,21 +170,15 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         break;
 
     case WM_TRAYICON: {
-        if (lParam == WM_RBUTTONUP) {
+        UINT event = LOWORD(lParam);
+        if (event == WM_CONTEXTMENU || (!g_nid.uVersion && event == WM_RBUTTONUP)) {
+            NOTIFYICONIDENTIFIER icon = {sizeof(icon), g_hHostWnd, g_nid.uID};
+            RECT bounds;
             POINT pt;
-            GetCursorPos(&pt);
-            HMENU hMenu = CreatePopupMenu();
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_SETTINGS, L"Settings...");
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_TASKMGR,  L"Open Task Manager");
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_REFRESH,  L"Refresh Theme");
-            AppendMenuW(hMenu, MF_STRING | (g_config.clickThrough ? MF_CHECKED : 0), ID_TRAY_CLICKTHROUGH, L"Click-Through Mode");
-            AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT,     L"Exit Monitor");
-
-            SetForegroundWindow(hWnd);
-            int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hWnd, NULL);
-            DestroyMenu(hMenu);
-
+            if (SUCCEEDED(Shell_NotifyIconGetRect(&icon, &bounds)))
+                pt = {(bounds.left + bounds.right) / 2, bounds.top};
+            else GetCursorPos(&pt);
+            UINT cmd = ui::ShowTrayMenu(g_hHostWnd, pt, g_config.settingsTheme, g_config.clickThrough);
             if (cmd == ID_TRAY_SETTINGS) {
                 OpenUserSettings(hWnd);
             } else if (cmd == ID_TRAY_TASKMGR) {
@@ -190,7 +198,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (cmd == ID_TRAY_EXIT) {
                 DestroyWindow(g_hHostWnd);
             }
-        } else if (lParam == WM_LBUTTONDBLCLK) {
+        } else if (event == WM_LBUTTONDBLCLK || event == NIN_KEYSELECT) {
             OpenUserSettings(hWnd);
         }
         break;
@@ -198,6 +206,8 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_SETTINGCHANGE:
     case WM_THEMECHANGED:
+    case WM_SYSCOLORCHANGE:
+    case WM_DWMCOLORIZATIONCOLORCHANGED:
         UpdateThemeColors();
         SyncWithTaskbar(hWnd);
         InvalidateRect(hWnd, NULL, FALSE);
@@ -351,11 +361,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
     // Tray Icon
     g_nid.hWnd = g_hHostWnd;
     g_nid.uID = 1001;
-    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = wc.hIconSm;
     wcscpy_s(g_nid.szTip, L"TaskbarMonitor");
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    AddTrayIcon();
 
     RefreshTrayTooltip();
 

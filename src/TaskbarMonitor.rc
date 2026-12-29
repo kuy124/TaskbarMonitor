@@ -6,20 +6,61 @@
 1 24 "TaskbarMonitor.manifest"
 IDI_TASKBARMONITOR ICON "TaskbarMonitor.ico"
 
-IDD_SENSOR_ACCESS DIALOGEX 0, 0, 220, 66
-STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+#define PROMPT_STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
+
+IDD_LICENSE DIALOGEX 0, 0, 366, 224
+STYLE PROMPT_STYLE
 EXSTYLE WS_EX_TOPMOST
-CAPTION "TaskbarMonitor sensor access"
+CAPTION "TaskbarMonitor License"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT "Windows needs administrator approval to read your hardware temperatures.", -1, 10, 9, 200, 22
-    DEFPUSHBUTTON "Continue", IDOK, 98, 42, 54, 14
-    PUSHBUTTON "Cancel", IDCANCEL, 156, 42, 54, 14
+    LTEXT "License agreement", IDC_DIALOG_TITLE, 14, 11, 338, 18
+    CONTROL "", IDC_LIC_TEXT, "EDIT", WS_TABSTOP | ES_MULTILINE | ES_READONLY | WS_VSCROLL, 14, 34, 338, 139
+    DEFPUSHBUTTON "I agree", IDOK, 14, 194, 166, 18
+    PUSHBUTTON "Decline", IDCANCEL, 186, 194, 166, 18
+END
+
+IDD_STARTUP DIALOGEX 0, 0, 268, 116
+STYLE PROMPT_STYLE
+EXSTYLE WS_EX_TOPMOST
+CAPTION "TaskbarMonitor"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Start with Windows?", IDC_DIALOG_TITLE, 14, 11, 240, 18
+    LTEXT "", IDC_DIALOG_BODY, 14, 33, 240, 26
+    LTEXT "", IDC_DIALOG_NOTE, 14, 60, 240, 13
+    DEFPUSHBUTTON "Enable startup", IDOK, 14, 86, 117, 18
+    PUSHBUTTON "Keep current setting", IDCANCEL, 137, 86, 117, 18
+END
+
+IDD_TEMPERATURES DIALOGEX 0, 0, 292, 150
+STYLE PROMPT_STYLE
+CAPTION "TaskbarMonitor"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "How should temperatures be shown?", IDC_DIALOG_TITLE, 14, 11, 264, 18
+    LTEXT "Hardware sensors measure CPU and GPU temperatures. If needed, TaskbarMonitor will ask for administrator approval and install the signed PawnIO sensor driver.\n\nEstimates use CPU and GPU activity. A ~ marks each estimate.", IDC_DIALOG_BODY, 14, 33, 264, 60
+    LTEXT "You can change this in Settings > Temperatures.", IDC_DIALOG_NOTE, 14, 94, 264, 11
+    PUSHBUTTON "Use sensors", IDYES, 14, 120, 84, 18
+    DEFPUSHBUTTON "Use estimates", IDNO, 104, 120, 84, 18
+    PUSHBUTTON "Decide later", IDCANCEL, 194, 120, 84, 18
+END
+
+IDD_SENSOR_ACCESS DIALOGEX 0, 0, 256, 100
+STYLE PROMPT_STYLE
+EXSTYLE WS_EX_TOPMOST
+CAPTION "TaskbarMonitor"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Allow sensor access?", IDC_DIALOG_TITLE, 14, 11, 228, 18
+    LTEXT "Windows needs administrator approval to read your hardware temperatures.", IDC_DIALOG_BODY, 14, 33, 228, 23
+    DEFPUSHBUTTON "Continue", IDOK, 14, 70, 111, 18
+    PUSHBUTTON "Cancel", IDCANCEL, 131, 70, 111, 18
 END
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION     1,2,10,0
-PRODUCTVERSION  1,2,10,0
+FILEVERSION     1,2,11,0
+PRODUCTVERSION  1,2,11,0
 FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
 FILEFLAGS       0x0L
 FILEOS          VOS_NT_WINDOWS32
@@ -32,12 +73,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "TaskbarMonitor Open Source Project"
             VALUE "FileDescription",  "TaskbarMonitor"
-            VALUE "FileVersion",      "1.2.10.0"
+            VALUE "FileVersion",      "1.2.11.0"
             VALUE "InternalName",     "TaskbarMonitor"
             VALUE "LegalCopyright",   "Copyright (C) 2026 TaskbarMonitor Project"
             VALUE "OriginalFilename", "TaskbarMonitor.exe"
             VALUE "ProductName",      "TaskbarMonitor"
-            VALUE "ProductVersion",   "1.2.10.0"
+            VALUE "ProductVersion",   "1.2.11.0"
         END
     END
     BLOCK "VarFileInfo"

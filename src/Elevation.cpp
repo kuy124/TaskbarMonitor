@@ -1,6 +1,7 @@
 #include "Elevation.h"
 #include "HardwareSensors.h"
 #include "Resource.h"
+#include "WindowsUI.h"
 #include <shlobj.h>
 #include <cerrno>
 #include <string>
@@ -18,6 +19,7 @@ DWORD LaunchElevation(SHELLEXECUTEINFOW& launch) {
 
 INT_PTR CALLBACK SensorAccessDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_INITDIALOG) {
+        ui::StyleDialog(dialog, IDOK);
         SetWindowLongPtrW(dialog, DWLP_USER, lParam);
         return TRUE;
     }
