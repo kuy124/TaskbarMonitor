@@ -9,6 +9,7 @@ SRCS = src/Config.cpp \
        src/Metrics.cpp \
        src/HardwareSensors.cpp \
        src/Renderer.cpp \
+       src/Activity.cpp \
        src/TaskbarSync.cpp \
        src/SettingsWindow.cpp \
        src/StartupDialog.cpp \

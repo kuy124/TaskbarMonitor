@@ -1,5 +1,6 @@
 #pragma once
 #include "Common.h"
+#include <array>
 
 #define CONFIG_REGISTRY_KEY L"Software\\TaskbarMonitor"
 
@@ -24,6 +25,33 @@ enum NetUnit {
     NET_UNIT_BITS = 1   // Kbps, Mbps
 };
 
+namespace Series {
+enum Id { Cpu, Gpu, CpuTemp, GpuTemp, Upload, Download, Ram, Used, DiskActivity, FreeSpace, Battery, Uptime, Count };
+inline constexpr const wchar_t* titles[] = {L"CPU usage", L"GPU usage", L"CPU temperature", L"GPU temperature",
+    L"Upload", L"Download", L"Memory", L"Memory used", L"Disk activity", L"Free space", L"Battery", L"Uptime"};
+}
+using ReadingOrder = std::array<DWORD, Series::Count>;
+inline constexpr ReadingOrder defaultOrder{Series::Upload, Series::Download, Series::Cpu, Series::Gpu,
+    Series::CpuTemp, Series::GpuTemp, Series::Ram, Series::Used, Series::DiskActivity, Series::FreeSpace,
+    Series::Battery, Series::Uptime};
+template<size_t N> inline bool ValidOrder(const std::array<DWORD,N>& order) {
+    unsigned seen = 0;
+    for (DWORD id : order) {
+        if (id >= order.size() || (seen & (1u << id))) return false;
+        seen |= 1u << id;
+    }
+    return true;
+}
+
+struct ReadingProfile {
+    DWORD visible, rows, interval;
+    ReadingOrder order = defaultOrder;
+    bool Valid() const {
+        return visible < (1u << 9) && rows <= ROW_TWO &&
+               interval >= 100 && interval <= 10000 && ValidOrder(order);
+    }
+};
+
 struct MonitorConfig {
     // Metric Visibility
     bool showNet;
@@ -35,6 +63,14 @@ struct MonitorConfig {
     bool showDisk;
     bool showBattery;
     bool showUptime;
+    ReadingOrder order = defaultOrder;
+    std::array<ReadingProfile, 3> profiles{{
+        {0b011101110, ROW_TWO, 1000}, // Gaming
+        {0b000001011, ROW_ONE, 1000}, // Work
+        {0b100011010, ROW_TWO, 5000}  // Battery saver
+    }};
+    std::array<int, 4> alerts{};
+    wchar_t display[CCHDEVICENAME]{}; // Empty follows the primary taskbar.
 
     // Storage
     wchar_t targetDrive[8];

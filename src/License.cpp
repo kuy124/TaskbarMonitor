@@ -25,7 +25,7 @@ void SetLicenseAccepted(bool accepted) {
 }
 
 static const wchar_t* kLicenseText =
-    L"TaskbarMonitor \x2014 Release Edition 1.2.12\r\n\r\n"
+    L"TaskbarMonitor \x2014 Release Edition 1.2.13\r\n\r\n"
     L"By running, installing, or using TaskbarMonitor you agree to the terms of "
     L"this license.\r\n\r\n"
     L"MIT LICENSE\r\n\r\n"

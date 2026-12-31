@@ -7,9 +7,11 @@ See network speed, CPU and GPU usage, temperatures, memory, and more on your Win
   <img src="screenshots/taskbar.png" alt="All readings in two rows, from network speed to battery and uptime">
 </picture>
 
+**Requirements:** Windows 10 or 11 (x64). Built-in sensors need .NET Framework 4.7.2 or later.
+
 1. **[Download for Windows](https://github.com/kuy124/TaskbarMonitor/releases/latest)**. Under **Assets**, choose the TaskbarMonitor ZIP.
 2. Select **Extract All**, then run `TaskbarMonitor.exe`.
-3. Click a reading to open **Settings → Metrics**, pick a preset, and click **Apply**.
+3. Click a reading to open **Settings**. Select **Metrics**, pick a preset, and click **Apply**.
 
 ## Examples
 
@@ -21,7 +23,27 @@ See network speed, CPU and GPU usage, temperatures, memory, and more on your Win
 
 ![Performance in two rows](screenshots/performance.png)
 
-Set the row count in **Position → Reading rows**. If readings don’t fit, scroll over them with the mouse wheel or two fingers.
+Choose one or two rows in **Position → Reading rows**. Scroll with the mouse wheel or two fingers to see more.
+
+![Scrolling from network speed to battery and uptime](screenshots/scrolling.gif)
+
+<details>
+<summary>Dashboard, alerts, profiles and multiple displays</summary>
+
+Right-click the TaskbarMonitor tray icon (under **^** if hidden) to see live charts above the menu options. Open **Settings** for the full **Dashboard** and 60 seconds of history.
+
+![Settings opens on Dashboard with 60 seconds of sample readings](screenshots/dashboard.png)
+
+- **Activity:** Set CPU or GPU alerts for usage (%) or measured temperature (°C). A limit of `0` turns that alert off.
+- **Profiles:** Drag one tile onto another to swap them. For example, put Battery beside Download. Check the preview and click **Apply**.
+- **Save a layout:** Choose **Gaming**, **Work** or **Battery saver**, then **Store current → Apply**. Restore it with **Load profile → Apply**.
+- **Profiles → Taskbar display:** Choose one screen with a Windows taskbar. If you disconnect it, readings move to the primary screen.
+
+| Activity | Profiles |
+| --- | --- |
+| ![Alert limits](screenshots/activity.png) | ![Battery beside Download in the layout preview](screenshots/profiles.png) |
+
+</details>
 
 <details>
 <summary>Scrolling and click-through</summary>
@@ -34,7 +56,7 @@ Can’t click or scroll? Right-click the tray icon and turn off **Click-through 
 
 | Off | On |
 | --- | --- |
-| ![Click-through unchecked](screenshots/tray-menu.png) | ![Click-through checked](screenshots/tray-menu-dark.png) |
+| ![Mini dashboard with click-through off](screenshots/tray-menu.png) | ![Mini dashboard with click-through on](screenshots/tray-menu-dark.png) |
 
 </details>
 
@@ -84,4 +106,4 @@ ctest --test-dir build -C Release --output-on-failure
 
 </details>
 
-MIT license. Bundled components: **Settings → Temperatures → Source and licenses**.
+[Report a bug](https://github.com/kuy124/TaskbarMonitor/issues/new) · MIT license · **Settings → Temperatures → Source and licenses**

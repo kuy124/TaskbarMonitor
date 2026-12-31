@@ -47,6 +47,19 @@ int main() {
         info.rcMonitor.right - info.rcMonitor.left, 48,
         NULL, NULL, instance, NULL);
     assert(taskbar);
+    wc.lpszClassName = L"Shell_SecondaryTrayWnd";
+    assert(RegisterClassW(&wc));
+    HWND second = CreateWindowW(wc.lpszClassName, L"Second", WS_POPUP | WS_VISIBLE,
+        0, 0, 500, 48, NULL, NULL, instance, NULL);
+    assert(second && SelectedTaskbar() == taskbar);
+    MONITORINFOEXW display{};
+    display.cbSize = sizeof(display);
+    assert(GetMonitorInfoW(MonitorFromWindow(second, MONITOR_DEFAULTTONEAREST), &display));
+    wcscpy_s(g_config.display, display.szDevice);
+    assert(SelectedTaskbar() == second);
+    DestroyWindow(second);
+    assert(SelectedTaskbar() == taskbar);
+    g_config.display[0] = 0;
     TickTaskbarPlacement(monitor);
     assert(!IsWindowVisible(monitor));
 

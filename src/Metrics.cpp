@@ -436,6 +436,8 @@ static std::mutex g_mutex;
 static std::condition_variable g_wake;
 static std::thread g_thread;
 static MonitorConfig g_pendingConfig;
+static MonitorConfig g_sampleConfig;
+static ULONGLONG g_sampleTime = 0;
 static SystemMetrics g_snapshot = ::g_metrics;
 static HardwareSensorStatus g_sensorSnapshot;
 static bool g_requested = false;
@@ -468,12 +470,20 @@ static void Run() {
         }
         if (sample) {
             g_config = config;
+            g_config.showCPU |= config.alerts[0] != 0;
+            g_config.showGPU |= config.alerts[1] != 0;
+            g_config.showCPUTemp |= config.alerts[2] != 0 && config.useLibreHardware;
+            g_config.showGPUTemp |= config.alerts[3] != 0 && config.useLibreHardware;
             UpdateAllMetrics();
         }
         if (probe && config.useLibreHardware) g_sensorStatus = ReadHardwareTemperatures();
         {
             std::lock_guard<std::mutex> lock(g_mutex);
             g_snapshot = g_metrics;
+            if (sample) {
+                g_sampleConfig = config;
+                g_sampleTime = GetTickCount64();
+            }
             if (!g_probeRequested) g_sensorSnapshot = g_sensorStatus;
         }
         if (g_notifyWindow) PostMessageW(g_notifyWindow, WM_METRICS_READY, 0, 0);
@@ -514,16 +524,31 @@ void CleanupMetrics() {
     if (sampling::g_thread.joinable()) sampling::g_thread.join();
 }
 
+static bool dashboardSampling = false;
+
+void SetDashboardSampling(bool enabled) {
+    if (enabled == dashboardSampling) return;
+    dashboardSampling = enabled;
+    UpdateAllMetrics();
+}
+
 void UpdateAllMetrics() {
     std::lock_guard<std::mutex> lock(sampling::g_mutex);
     if (!sampling::g_thread.joinable()) return;
     sampling::g_pendingConfig = g_config;
+    if (dashboardSampling) {
+        auto& c = sampling::g_pendingConfig;
+        c.showCPU = c.showGPU = c.showCPUTemp = c.showGPUTemp = true;
+        c.showRAM = c.showDisk = c.showNet = c.showBattery = true;
+    }
     sampling::g_requested = true;
     sampling::g_wake.notify_one();
 }
 
-SystemMetrics GetLatestMetrics() {
+SystemMetrics GetLatestMetrics(MonitorConfig* sampled, ULONGLONG* sampledAt) {
     std::lock_guard<std::mutex> lock(sampling::g_mutex);
+    if (sampled) *sampled = sampling::g_sampleConfig;
+    if (sampledAt) *sampledAt = sampling::g_sampleTime;
     return sampling::g_snapshot;
 }
 

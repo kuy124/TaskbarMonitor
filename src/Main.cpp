@@ -3,6 +3,7 @@
 #include <wchar.h>
 #include "Theme.h"
 #include "Metrics.h"
+#include "Activity.h"
 #include "Renderer.h"
 #include "TaskbarSync.h"
 #include "SettingsWindow.h"
@@ -52,7 +53,7 @@ static bool ApplyWheelInput(HWND hWnd, int wheelValue) {
 }
 
 static void RecoverMonitorWindow() {
-    HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    HWND taskbar = SelectedTaskbar();
     if (!taskbar) return;
     if (g_hWnd && IsWindow(g_hWnd)) {
         if (IsAttachedToTaskbar(g_hWnd, taskbar)) return;
@@ -72,6 +73,7 @@ static void RecoverMonitorWindow() {
     g_hWnd = NULL;
     CleanupTaskbarHooks();
     CreateMonitorWindow((HINSTANCE)GetWindowLongPtrW(g_hHostWnd, GWLP_HINSTANCE));
+    SetSettingsOwner(g_hWnd);
 }
 
 static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -79,7 +81,7 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         AddTrayIcon();
         RecoverMonitorWindow();
         if (g_hWnd) {
-            g_hTaskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+            g_hTaskbar = SelectedTaskbar();
             InitTaskbarHooks(g_hWnd);
             SyncWithTaskbar(g_hWnd);
         }
@@ -95,7 +97,7 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         if (wParam == TIMER_ELEVATION) { PollElevatedRestart(hWnd); RefreshHardwareSensorStatus(); }
         return 0;
     case WM_METRICS_READY:
-        g_metrics = GetLatestMetrics();
+        ReceiveActivity(g_nid);
         RefreshTrayTooltip();
         RefreshHardwareSensorStatus();
         if (g_hWnd && IsWindow(g_hWnd)) InvalidateRect(g_hWnd, NULL, FALSE);
@@ -171,9 +173,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
     case WM_LBUTTONDBLCLK:
     case WM_LBUTTONDOWN:
-        if (!g_config.clickThrough) {
-            OpenUserSettings(hWnd);
-        }
+        if (!g_config.clickThrough) OpenUserSettings(hWnd);
         break;
 
     case WM_MOUSEWHEEL:
@@ -287,7 +287,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         KillTimer(hWnd, TIMER_METRICS);
         KillTimer(hWnd, TIMER_PLACEMENT);
         KillTimer(hWnd, TIMER_SCROLL);
-        CloseSettingsWindow();
         CleanupTaskbarHooks();
         if (g_hWnd == hWnd) g_hWnd = NULL;
         break;
@@ -308,7 +307,7 @@ static void CreateMonitorWindow(HINSTANCE hInstance) {
         L"TaskbarMonitor", L"TaskbarMonitor", WS_POPUP,
         0, 0, g_curWidth, g_monitorHeight, NULL, NULL, hInstance, NULL);
     if (!g_hWnd) return;
-    g_hTaskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    g_hTaskbar = SelectedTaskbar();
     BOOL excludeFromPeek = TRUE;
     DwmSetWindowAttribute(g_hWnd, DWMWA_EXCLUDED_FROM_PEEK,
                           &excludeFromPeek, sizeof(excludeFromPeek));
@@ -370,7 +369,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
     }
 
     g_uTaskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
-    g_hTaskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    g_hTaskbar = SelectedTaskbar();
 
     WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
     wc.style = CS_HREDRAW | CS_VREDRAW;

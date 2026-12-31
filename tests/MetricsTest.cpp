@@ -1,4 +1,5 @@
 #include "Config.h"
+#include "Activity.h"
 #include "Metrics.h"
 #include "GpuUsage.h"
 #include "SettingsWindow.h"
@@ -88,6 +89,16 @@ static BOOL FakeSystemTimes(FILETIME* idle, FILETIME* kernel, FILETIME* user) {
 #undef ReadHardwareTemperatures
 #undef CloseHardwareSensors
 
+static NOTIFYICONDATAW notification{};
+static BOOL CaptureNotification(DWORD action, NOTIFYICONDATAW* data) {
+    assert(action == NIM_MODIFY && data->uFlags == NIF_INFO);
+    notification = *data;
+    return TRUE;
+}
+#define Shell_NotifyIconW CaptureNotification
+#include "../src/Activity.cpp"
+#undef Shell_NotifyIconW
+
 static bool updaterElevated = true;
 static int updateResources = 0;
 static bool FakeUpdaterElevation() { return updaterElevated; }
@@ -106,9 +117,29 @@ int g_availableLength = -1;
 TaskbarEdge g_taskbarEdge = TaskbarEdge::Bottom;
 void SyncWithTaskbar(HWND) {}
 static LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    static HMENU liveMenu;
+    if (message == WM_ENTERIDLE && wParam == MSGF_MENU && liveMenu) {
+        RECT header, settings;
+        assert(GetMenuItemRect(nullptr, liveMenu, 0, &header));
+        assert(GetMenuItemRect(nullptr, liveMenu, 1, &settings));
+        assert(header.bottom <= settings.top && header.bottom-header.top > 4*(settings.bottom-settings.top));
+        sampling::g_sampleConfig = g_config;
+        sampling::g_sampleTime += 1000;
+        ReceiveActivity({});
+        assert(IsWindowVisible((HWND)lParam) && dashboardSampling);
+        liveMenu = nullptr;
+        PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+        return 0;
+    }
     if (message == WM_INITMENUPOPUP) {
         HMENU menu = reinterpret_cast<HMENU>(wParam);
         assert(GetMenuDefaultItem(menu, FALSE, 0) == ID_TRAY_SETTINGS);
+        MENUITEMINFOW header{sizeof(header)};
+        header.fMask = MIIM_FTYPE;
+        assert(GetMenuItemInfoW(menu, 0, TRUE, &header));
+        assert((header.fType & MFT_OWNERDRAW) && (header.fType & MFT_SEPARATOR));
+        assert(dashboardSampling && GetMenuItemID(menu, 1) == ID_TRAY_SETTINGS);
+        assert(!FindWindowW(L"TaskbarMonitorDashboard", nullptr));
         for (UINT id : {ID_TRAY_SETTINGS, ID_TRAY_TASKMGR, ID_TRAY_REFRESH, ID_TRAY_CLICKTHROUGH, ID_TRAY_EXIT}) {
             wchar_t name[64];
             assert(GetMenuStringW(menu, id, name, _countof(name), MF_BYCOMMAND) > 0);
@@ -118,6 +149,7 @@ static LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARA
             PostMessageW(window, WM_KEYDOWN, VK_DOWN, 0);
             PostMessageW(window, WM_KEYDOWN, VK_RETURN, 0);
         } else if (trayMenus == 1) PostMessageW(window, WM_CHAR, 't', 0);
+        else if (trayMenus == 2) liveMenu = menu;
         else PostMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
         ++trayMenus;
         return 0;
@@ -138,7 +170,12 @@ template<class Ready> static void WaitFor(Ready ready) {
     ULONGLONG start = GetTickCount64();
     while (!ready()) {
         MSG message;
-        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&message); DispatchMessageW(&message); }
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+            // Draining the queue can span an entire tile animation.
+            if (ready()) return;
+        }
         assert(GetTickCount64() - start < 15000);
         UpdateAllMetrics();
         MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
@@ -202,6 +239,19 @@ static void CheckFirstRunDialogs() {
     LoadConfig();
     assert(!g_config.temperatureChoiceMade && !g_config.useLibreHardware);
     assert(SaveConfig() && savedRows == 0);
+    DWORD groups[] = {4, 0, 1, 2, 3, 5, 6, 7, 8};
+    assert(RegSetKeyValueW(HKEY_CURRENT_USER, CONFIG_REGISTRY_KEY, L"ReadingOrder", REG_BINARY, groups, sizeof(groups)) == ERROR_SUCCESS);
+    LoadConfig();
+    assert(ValidOrder(g_config.order) && g_config.order[0] == Series::Battery && g_config.order[2] == Series::Download);
+    auto layout = defaultOrder;
+    std::swap(layout[3], layout[10]);
+    assert(RegSetKeyValueW(HKEY_CURRENT_USER, CONFIG_REGISTRY_KEY, L"ReadingOrderV2", REG_BINARY, &layout, sizeof(layout)) == ERROR_SUCCESS);
+    LoadConfig();
+    assert(g_config.order == layout);
+    layout[1] = layout[0];
+    assert(RegSetKeyValueW(HKEY_CURRENT_USER, CONFIG_REGISTRY_KEY, L"ReadingOrderV2", REG_BINARY, &layout, sizeof(layout)) == ERROR_SUCCESS);
+    LoadConfig();
+    assert(g_config.order == defaultOrder);
     for (DWORD rows : {1u, 2u, 99u}) {
         assert(RegSetKeyValueW(HKEY_CURRENT_USER, CONFIG_REGISTRY_KEY, L"RowMode", REG_DWORD, &rows, sizeof(rows)) == ERROR_SUCCESS);
         LoadConfig();
@@ -247,6 +297,16 @@ static void CheckTaskbarReadings(HINSTANCE instance) {
     UpdateThemeColors();
     assert(g_theme.value == g_config.colValue && g_theme.label == g_config.colLabel);
     RenderOverlay(band, dc);
+    const auto originalMetrics = g_metrics;
+    g_config.alerts[0] = 90;
+    sampling::g_snapshot.cpuUsage = 95;
+    sampling::g_sampleConfig = g_config;
+    sampling::g_sampleTime = 1000;
+    ReceiveActivity({});
+    assert(wcsstr(notification.szInfo, L"CPU usage: 95% (limit 90%)"));
+    g_config.alerts[0] = 0;
+    g_metrics = originalMetrics;
+    RenderOverlay(band, dc);
     assert(g_curWidth >= 40 && g_curWidth <= 512 && GetPixel(dc, 0, 0) == g_config.colBackground);
     int top = 48, bottom = -1;
     for (int y = 0; y < 48; ++y) {
@@ -290,6 +350,18 @@ static void CheckTaskbarReadings(HINSTANCE instance) {
     draft.showCPU = draft.showUptime = false;
     assert(RenderPreview(band, dc, preview, draft).rows == 0);
     assert(g_curWidth == liveWidth && g_theme.background == g_config.colBackground);
+    // Three readings: the last tile belongs to the top row, as in Profiles.
+    MoveWindow(band, 0, 0, 512, 48, FALSE);
+    g_config.showBattery = true;
+    g_config.showDividers = false;
+    RenderOverlay(band, dc);
+    int upper = 0, lower = 0;
+    for (int y = 0; y < 48; ++y)
+        for (int x = g_curWidth - 30; x < g_curWidth; ++x)
+            if (GetPixel(dc, x, y) != g_config.colBackground) ++(y < 24 ? upper : lower);
+    assert(upper > 0 && lower == 0);
+    g_config.showBattery = false;
+    g_config.showDividers = true;
     g_config.showCPU = g_config.showGPU = false;
     RenderOverlay(band, dc);
     assert(GetPixel(dc, 0, 0) == g_transparentKey); // No blank panel when all readings are off.
@@ -458,6 +530,126 @@ static RECT ChildRect(HWND window, int id) {
     return rectangle;
 }
 
+static void CheckTileDrag(HWND window) {
+    HWND battery = GetDlgItem(window, IDC_TILE + Series::Battery);
+    auto rect = [&](int id) { return ChildRect(window, IDC_TILE + id); };
+    const RECT home = rect(Series::Battery), target = rect(Series::Gpu);
+    BOOL animations = FALSE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+    auto pointer = [&](UINT msg, POINT pt) {
+        // Mouse coordinates are relative to the captured button, which moves under the pointer.
+        MapWindowPoints(window, battery, &pt, 1);
+        SendMessageW(battery, msg, msg == WM_LBUTTONUP ? 0 : MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
+    };
+    auto settle = [&](int id, RECT start, RECT end) {
+        bool intermediate = false;
+        WaitFor([&] {
+            RECT r = rect(id);
+            if (EqualRect(&r, &end)) return true;
+            intermediate |= !EqualRect(&r, &start);
+            return false;
+        });
+        assert(!animations || intermediate);
+    };
+    const POINT to{target.left + 25, target.top + 5};
+    auto drag = [&] {
+        pointer(WM_LBUTTONDOWN, {home.left + 5, home.top + 5});
+        pointer(WM_MOUSEMOVE, to);
+        RECT held = rect(Series::Battery);
+        assert(GetCapture() == battery && held.left == to.x - 5 && held.top == to.y - 5);
+        return held;
+    };
+    for (int cancel = 0; cancel < 3; ++cancel) {
+        RECT held = drag();
+        if (!cancel) {
+            settle(Series::Gpu, target, home);
+            MSG escape = {battery, WM_KEYDOWN, VK_ESCAPE};
+            assert(IsDialogMessageW(window, &escape));
+        } else if (cancel == 1) ReleaseCapture();
+        else pointer(WM_LBUTTONUP, {-10, -10});
+        assert(IsWindow(window) && !GetCapture());
+        settle(Series::Battery, held, home);
+        RECT gpu = rect(Series::Gpu);
+        assert(EqualRect(&gpu, &target));
+    }
+    RECT held = drag();
+    RECT cpu = rect(Series::Cpu);
+    pointer(WM_MOUSEMOVE, {cpu.left + 5, cpu.top + 5});
+    pointer(WM_MOUSEMOVE, to);
+    settle(Series::Gpu, target, home);
+    pointer(WM_LBUTTONUP, to);
+    settle(Series::Battery, held, target);
+    RECT gpu = rect(Series::Gpu), unchanged = rect(Series::Cpu);
+    assert(!GetCapture() && GetFocus() == battery && EqualRect(&gpu, &home) && EqualRect(&unchanged, &cpu));
+}
+
+static void CheckActivity() {
+    ActivityHistory history;
+    MonitorConfig c{};
+    c.showCPU = c.showCPUTemp = c.useLibreHardware = true;
+    c.alerts = {90, 0, 80, 0};
+    SystemMetrics m{};
+    m.cpuUsage = 91; m.cpuTemp = 88; m.cpuTempEstimated = true;
+    assert(history.Record(1000, m, c) == 1);
+    assert(!history.Record(1500, m, c));
+    m.cpuTempEstimated = false;
+    assert(history.Record(2100, m, c) == 4);
+    m.cpuUsage = 89;
+    assert(!history.Record(3100, m, c));
+    m.cpuUsage = 95;
+    assert(!history.Record(4100, m, c));
+    m.cpuUsage = 60;
+    assert(!history.Record(62000, m, c));
+    assert(history.samples.front().time == 2100);
+    m.cpuUsage = 90;
+    assert(history.Record(63000, m, c) == 1);
+    c.alerts = {};
+    assert(!history.Record(125000, m, c) && history.samples.size() == 1);
+    assert(history.samples.back().value[Series::Gpu] < 0);
+    auto profile = c.profiles[0];
+    assert(profile.Valid());
+    profile.order[1] = profile.order[0];
+    assert(!profile.Valid());
+}
+
+static void CheckDashboardCharts() {
+    HDC screen = GetDC(nullptr), dc = CreateCompatibleDC(screen);
+    HBITMAP image = CreateCompatibleBitmap(screen, 1144, 776);
+    auto old = SelectObject(dc, image);
+    SystemMetrics m{};
+    m.gpuUsage = 80;
+    for (int i = 0; i <= 60; ++i) {
+        m.cpuUsage = i >= 20 && i < 40 ? -1 : 80;
+        history.Record(1000 * (i + 1), m, g_config);
+    }
+    ui::Style s;
+    for (int mode : {THEME_DARK, THEME_LIGHT}) {
+        s.SetTheme(nullptr, mode);
+        for (int scale : {1, 2}) {
+            s.SetDpi(nullptr, 96 * scale, 28);
+            DrawDashboard(dc, {0,0,572*scale,388*scale}, s);
+            auto pixel = [&](int x) { return GetPixel(dc, x*scale, 94*scale); };
+            // A missing CPU interval must leave a break in the fill, independent of GPU.
+            assert(pixel(120) == s.card && pixel(286) == s.window);
+            if (!s.highContrast) {
+                assert(pixel(58) != s.card && pixel(225) != s.card);
+                assert(pixel(412) != s.card && pixel(412) != pixel(58));
+            }
+            PaintDashboard(dc, {0,0,320*scale,243*scale}, s, true);
+            assert(GetPixel(dc, 120*scale, 50*scale) == s.card); // Tray lines have no fill.
+        }
+        s.highContrast = true;
+        DrawDashboard(dc, {0,0,1144,776}, s);
+        assert(GetPixel(dc, 116, 188) == s.card && ChartColor(s, Series::Cpu) == s.text);
+    }
+    s.ClearFonts();
+    history = {};
+    SelectObject(dc, old);
+    DeleteObject(image);
+    DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+}
+
 static void CheckLayoutSettings(HINSTANCE instance, HWND host) {
     MonitorConfig saved = g_config;
     DWORD drives = GetLogicalDrives();
@@ -467,12 +659,43 @@ static void CheckLayoutSettings(HINSTANCE instance, HWND host) {
     const std::wstring drive = g_config.targetDrive;
     OpenSettingsWindow(instance, host);
     HWND window = g_hSettingsWnd;
+    HWND dashboard = FindWindowExW(window, NULL, L"BUTTON", L"Dashboard");
+    HWND metrics = FindWindowExW(window, NULL, L"BUTTON", L"Metrics");
+    assert(dashboard && metrics && IsDlgButtonChecked(window, GetDlgCtrlID(dashboard)));
+    RECT sidebar = ChildRect(window, GetDlgCtrlID(dashboard));
+    assert(sidebar.bottom <= ChildRect(window, GetDlgCtrlID(metrics)).top);
+    assert(GetNextDlgGroupItem(window, dashboard, FALSE) == metrics && dashboardSampling);
+    UpdateWindow(window);
+    sampling::g_sampleConfig = g_config;
+    sampling::g_sampleTime += 1000;
+    ReceiveActivity({});
+    RECT dirty;
+    assert(GetUpdateRect(window, &dirty, FALSE) && dirty.left > sidebar.right && dirty.top > 0);
+    UpdateWindow(window);
+    ReceiveActivity({});
+    assert(!GetUpdateRect(window, nullptr, FALSE));
+    assert(ui::ShowTrayMenu(host, {30, 400, 60, 430}, TaskbarEdge::Bottom, THEME_AUTO, false) == 0);
+    assert(dashboardSampling);
     auto button = [&](const wchar_t* title) {
         HWND control = FindWindowExW(window, NULL, L"BUTTON", title);
         assert(control && IsWindowVisible(control) && (GetWindowLongPtrW(control, GWL_STYLE) & WS_TABSTOP));
         SendMessageW(control, BM_CLICK, 0, 0);
     };
     const int before = writes;
+    Click(GetDlgItem(window, 1206));
+    assert(!dashboardSampling);
+    assert(IsWindowVisible(GetDlgItem(window, IDC_ALERT_CPU)));
+    SetDlgItemInt(window, IDC_ALERT_CPU, 77, FALSE);
+    Click(GetDlgItem(window, 1207));
+    button(L"Load profile");
+    assert(IsDlgButtonChecked(window, IDC_CHK_GPU));
+    assert(!IsWindowVisible(GetDlgItem(window, IDC_TILE + Series::Upload)));
+    HWND cpu = GetDlgItem(window, IDC_TILE + Series::Cpu);
+    RECT first = ChildRect(window, IDC_TILE + Series::Cpu);
+    SendMessageW(cpu, WM_KEYDOWN, VK_RIGHT, 0);
+    assert(ChildRect(window, IDC_TILE + Series::Cpu).left > first.left);
+    button(L"Store current");
+    Click(GetDlgItem(window, 1200));
     wchar_t status[96] = {};
     g_availableLength = 0;
     button(L"Essentials");
@@ -496,9 +719,32 @@ static void CheckLayoutSettings(HINSTANCE instance, HWND host) {
     assert(writes == before && g_config.showDisk && !g_config.showCPUTemp);
     button(L"Cancel");
     assert(!g_hSettingsWnd && g_config.showDisk && !g_config.showCPUTemp);
+    assert(g_config.alerts == saved.alerts && g_config.order == saved.order && g_config.profiles[0].order == saved.profiles[0].order);
 
     OpenSettingsWindow(instance, host);
     window = g_hSettingsWnd;
+    Click(GetDlgItem(window, 1206));
+    SetDlgItemInt(window, IDC_ALERT_CPU, 77, FALSE);
+    Click(GetDlgItem(window, 1201));
+    SendDlgItemMessageW(window, IDC_COMBO_ROWS, CB_SETCURSEL, ROW_ONE, 0);
+    Click(GetDlgItem(window, 1207));
+    RECT upload = ChildRect(window, IDC_TILE + Series::Upload);
+    assert(ChildRect(window, IDC_TILE + Series::Download).top == upload.top);
+    Click(GetDlgItem(window, 1201));
+    SendDlgItemMessageW(window, IDC_COMBO_ROWS, CB_SETCURSEL, ROW_TWO, 0);
+    Click(GetDlgItem(window, 1207));
+    assert(ChildRect(window, IDC_TILE + Series::Download).top > upload.top);
+    RECT target = ChildRect(window, IDC_TILE + Series::Gpu);
+    CheckTileDrag(window);
+    RECT moved = ChildRect(window, IDC_TILE + Series::Battery);
+    RECT down = ChildRect(window, IDC_TILE + Series::Download);
+    assert(moved.left == target.left && moved.top == down.top && moved.left > down.left);
+    button(L"Store current");
+    SendDlgItemMessageW(window, IDC_TILE + Series::Battery, WM_KEYDOWN, VK_UP, 0);
+    assert(ChildRect(window, IDC_TILE + Series::Battery).top < moved.top);
+    button(L"Load profile");
+    assert(ChildRect(window, IDC_TILE + Series::Battery).top == moved.top);
+    Click(GetDlgItem(window, 1200));
     button(L"Essentials");
     SendDlgItemMessageW(window, IDC_CHK_GPU, BM_CLICK, 0, 0);
     Click(FindWindowExW(window, NULL, L"BUTTON", L"Position"));
@@ -522,6 +768,8 @@ static void CheckLayoutSettings(HINSTANCE instance, HWND host) {
     assert(SendDlgItemMessageW(window, IDC_COMBO_ALIGN, CB_SETCURSEL, ALIGN_RIGHT, 0) == ALIGN_RIGHT);
     button(L"Apply");
     assert(savedRows == 1 && g_config.offsetX == -12 && g_config.showGPU && !g_config.showDisk);
+    assert(g_config.alerts[0] == 77 && g_config.order == g_config.profiles[0].order);
+    assert(g_config.order[1] == Series::Download && g_config.order[3] == Series::Battery);
     assert(drive == g_config.targetDrive && g_config.useLibreHardware == saved.useLibreHardware);
     g_taskbarEdge = TaskbarEdge::Top;
     g_curWidth = oldWidth;
@@ -542,7 +790,7 @@ static void CheckLayoutSettings(HINSTANCE instance, HWND host) {
 static void CheckSettingsPages(HWND window, UINT dpi) {
     RECT client;
     GetClientRect(window, &client);
-    for (const wchar_t* title : {L"Metrics", L"Position", L"Text", L"Colors", L"System", L"Temperatures"}) {
+    for (const wchar_t* title : {L"Metrics", L"Position", L"Text", L"Colors", L"System", L"Activity", L"Profiles", L"Dashboard", L"Temperatures"}) {
         HWND page = FindWindowExW(window, NULL, L"BUTTON", title);
         assert(page);
         SendMessageW(page, BM_CLICK, 0, 0);
@@ -618,8 +866,10 @@ static void CheckTemperatureLayout(HWND window, UINT dpi) {
 }
 
 int main(int argc, char** argv) {
+    CheckActivity();
     SetProcessDPIAware(); // Match the app: compare physical pixels, not virtualized window rectangles.
     SetDefaults();
+    CheckDashboardCharts();
     int nativeGpuReads = 0;
     sampling::g_config = g_config;
     sampling::g_config.useLibreHardware = false;
@@ -713,6 +963,7 @@ int main(int argc, char** argv) {
     assert(ui::ShowTrayMenu(host, {26, 0, 54, 30}, TaskbarEdge::Top, THEME_LIGHT, true) == ID_TRAY_TASKMGR);
     assert(ui::ShowTrayMenu(host, {0, 280, 30, 320}, TaskbarEdge::Left, THEME_AUTO, false) == 0);
     assert(ui::ShowTrayMenu(host, {600, 280, 630, 320}, TaskbarEdge::Right, THEME_AUTO, false) == 0 && trayMenus == 4);
+    assert(!dashboardSampling);
     CheckLayoutSettings(wc.hInstance, host);
     assert(InitMetrics(host) && InitMetrics(host));
     OpenSettingsWindow(wc.hInstance, host);
@@ -720,7 +971,11 @@ int main(int argc, char** argv) {
     HWND metrics = FindWindowExW(g_hSettingsWnd, NULL, L"BUTTON", L"Metrics");
     HWND position = FindWindowExW(g_hSettingsWnd, NULL, L"BUTTON", L"Position");
     assert(metrics && position);
-    SetFocus(metrics);
+    HWND dashboard = FindWindowExW(g_hSettingsWnd, NULL, L"BUTTON", L"Dashboard");
+    SetFocus(dashboard);
+    MSG firstKey = {dashboard, WM_KEYDOWN, VK_DOWN};
+    assert(IsDialogMessageW(g_hSettingsWnd, &firstKey));
+    assert(GetFocus() == metrics && IsWindowVisible(GetDlgItem(g_hSettingsWnd, IDC_CHK_NET)));
     MSG key = {metrics, WM_KEYDOWN, VK_DOWN};
     assert(IsDialogMessageW(g_hSettingsWnd, &key));
     assert(GetFocus() == position && IsWindowVisible(GetDlgItem(g_hSettingsWnd, IDC_EDIT_OFFSETX)));
@@ -777,7 +1032,8 @@ int main(int argc, char** argv) {
     }
     sensorScenario = 1;
     assert(RequestHardwareSensorRefresh());
-    WaitFor([&] { return GetLatestMetrics().cpuTemp == 93; });
+    // A regular sample can finish while the explicit refresh is still pending.
+    WaitFor([&] { return GetHardwareSensorStatus().temperatures.cpu == 93 && GetLatestMetrics().cpuTemp == 93; });
     assert(!GetLatestMetrics().cpuTempEstimated); // Never conceal a real high reading.
     RefreshHardwareSensorStatus();
     wchar_t text[512];
@@ -805,7 +1061,7 @@ int main(int argc, char** argv) {
     }
     sensorScenario = 3;
     assert(RequestHardwareSensorRefresh());
-    WaitFor([&] { return GetLatestMetrics().cpuTemp == 81.4; });
+    WaitFor([&] { return GetHardwareSensorStatus().temperatures.cpu == 81.4 && GetLatestMetrics().cpuTemp == 81.4; });
     assert(!GetLatestMetrics().cpuTempEstimated && !GetLatestMetrics().gpuTempEstimated);
     RefreshHardwareSensorStatus();
     GetDlgItemTextW(g_hSettingsWnd, 1126, text, _countof(text));

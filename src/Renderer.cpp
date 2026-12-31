@@ -67,43 +67,39 @@ static OverlaySize DrawReadings(HDC hdc, int thickness, UINT dpi, const MonitorC
                                 const SystemMetrics& metrics, const ThemeColors& theme,
                                 COLORREF background, const RECT& area, bool preview, bool single, int sideLimit = 0) {
     const bool side = IsSideTaskbar(g_taskbarEdge);
-    MetricColumn columns[GroupCount * 2] = {};
-    int count = 0, lines = 0;
-    auto add = [&](Group group, const wchar_t* label, const wchar_t* sample, COLORREF color = CLR_INVALID) -> MetricRow& {
-        if (single || !count || columns[count - 1].rows[0].group != group) ++count;
-        auto& column = columns[count - 1];
-        auto& row = column.rows[column.count++];
-        lines = std::max(lines, column.count);
+    MetricRow values[Series::Count] = {};
+    auto add = [&](int series, Group group, const wchar_t* label, const wchar_t* sample, COLORREF color = CLR_INVALID) -> MetricRow& {
+        auto& row = values[series];
         row = {group, label, sample, color == CLR_INVALID ? theme.value : color, {}};
         return row;
     };
     if (config.showNet) {
         bool bits = config.netUnit == NET_UNIT_BITS;
         const wchar_t* sample = bits ? L"1000 Mbps" : L"1024 MB/s";
-        auto& up = add(Network, L"\xe74a", sample, theme.upload);
-        auto& down = add(Network, L"\xe74b", sample, theme.download);
+        auto& up = add(Series::Upload, Network, L"\xe74a", sample, theme.upload);
+        auto& down = add(Series::Download, Network, L"\xe74b", sample, theme.download);
         FormatNetworkSpeed(metrics.uploadSpeed, bits, up.value, _countof(up.value));
         FormatNetworkSpeed(metrics.downloadSpeed, bits, down.value, _countof(down.value));
     }
-    if (config.showCPU) Percent(add(Load, L"CPU", L"100%"), metrics.cpuUsage);
-    if (config.showGPU) Percent(add(Load, L"GPU", L"100%"), metrics.gpuUsage);
+    if (config.showCPU) Percent(add(Series::Cpu, Load, L"CPU", L"100%"), metrics.cpuUsage);
+    if (config.showGPU) Percent(add(Series::Gpu, Load, L"GPU", L"100%"), metrics.gpuUsage);
     if (config.showCPUTemp) {
-        auto& cpu = add(Temperature, L"CPU", L"~100\u00b0C");
+        auto& cpu = add(Series::CpuTemp, Temperature, L"CPU", L"~100\u00b0C");
         FormatTemperature(metrics.cpuTemp, metrics.cpuTempEstimated, cpu.value, _countof(cpu.value));
     }
     if (config.showGPUTemp) {
-        auto& gpu = add(Temperature, L"GPU", L"~100\u00b0C");
+        auto& gpu = add(Series::GpuTemp, Temperature, L"GPU", L"~100\u00b0C");
         FormatTemperature(metrics.gpuTemp, metrics.gpuTempEstimated, gpu.value, _countof(gpu.value));
     }
     if (config.showRAM) {
-        Percent(add(Memory, L"RAM", L"100%"), metrics.memUsage);
-        auto& used = add(Memory, L"Used", L"99.9 GB");
+        Percent(add(Series::Ram, Memory, L"RAM", L"100%"), metrics.memUsage);
+        auto& used = add(Series::Used, Memory, L"Used", L"99.9 GB");
         swprintf_s(used.value, L"%.1f GB", metrics.memUsedGB);
     }
     wchar_t drive[] = {config.targetDrive[0], L':', 0};
     if (config.showDisk) {
-        Percent(add(Disk, L"Disk", L"100%"), metrics.diskUsage);
-        auto& space = add(Disk, drive, L"999 GB");
+        Percent(add(Series::DiskActivity, Disk, L"Disk", L"100%"), metrics.diskUsage);
+        auto& space = add(Series::FreeSpace, Disk, drive, L"999 GB");
         if (metrics.diskFreeGB < 0) wcscpy_s(space.value, L"N/A");
         else if (metrics.diskFreeGB >= 1000) swprintf_s(space.value, L"%.1f TB", metrics.diskFreeGB / 1024.0);
         else swprintf_s(space.value, L"%.0f GB", metrics.diskFreeGB);
@@ -114,28 +110,31 @@ static OverlaySize DrawReadings(HDC hdc, int thickness, UINT dpi, const MonitorC
             int level = std::clamp(int(metrics.batteryPercent / 10), 0, 10);
             battery[0] = metrics.batteryCharging ? L'\xe945' : level == 10 ? L'\xe83f' : L'\xe850' + level;
         }
-        auto& power = add(System, battery, L"100%");
+        auto& power = add(Series::Battery, System, battery, L"100%");
         if (metrics.hasBattery) Percent(power, metrics.batteryPercent);
         else wcscpy_s(power.value, L"AC");
     }
     if (config.showUptime) {
-        auto& uptime = add(System, L"\xe916", L"999h 59m");
+        auto& uptime = add(Series::Uptime, System, L"\xe916", L"999h 59m");
         ULONGLONG minutes = preview ? 2 * 60 + 35 : GetTickCount64() / 60000;
         swprintf_s(uptime.value, L"%lluh %02llum", minutes / 60, minutes % 60);
+    }
+    MetricColumn columns[Series::Count] = {};
+    int count = 0, lines = 0;
+    for (auto id : config.order) {
+        const auto& row = values[id];
+        if (!row.label) continue;
+        if (single || !count || columns[count - 1].count == 2 ||
+            (side && columns[count - 1].rows[0].group != row.group)) ++count;
+        auto& column = columns[count - 1];
+        column.rows[column.count++] = row;
+        lines = std::max(lines, column.count);
     }
     if (!count) {
         ui::Fill(hdc, area, preview ? background : g_transparentKey);
         return side ? OverlaySize{thickness, 40, 0} : OverlaySize{40, thickness, 0};
     }
 
-    // Keep natural pairs together, then stack adjacent single readings.
-    for (int i = 1; !side && !single && i < count; ++i) {
-        if (columns[i - 1].count == 1 && columns[i].count == 1) {
-            columns[i - 1].rows[1] = columns[i].rows[0];
-            columns[i - 1].count = lines = 2;
-            columns[i].count = 0;
-        }
-    }
     const int limit = side ? thickness / 3 : (thickness - 4) / lines;
     const int fontHeight = sideLimit ? sideLimit : std::min(MulDiv(config.fontSize, dpi, 72), std::max(8, limit));
     auto font = [](int size, const wchar_t* family, int weight) {
@@ -205,6 +204,14 @@ static OverlaySize DrawReadings(HDC hdc, int thickness, UINT dpi, const MonitorC
         return DrawReadings(hdc, thickness, dpi, config, metrics, theme, background, area, preview, false, fit);
     }
 
+    if (preview && IsRectEmpty(&area)) {
+        DeleteDC(dc);
+        DeleteObject(icons);
+        DeleteObject(label);
+        DeleteObject(value);
+        return {width, height, lines};
+    }
+
     HBITMAP bitmap = CreateCompatibleBitmap(hdc, width, height);
     HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
     ui::Fill(dc, {0, 0, width, height}, background);
@@ -240,7 +247,7 @@ static OverlaySize DrawReadings(HDC hdc, int thickness, UINT dpi, const MonitorC
             cursor += config.itemSpacing;
         }
         int x = side ? centered(column.stacked ? column.labelWidth : column.width) : cursor;
-        int y = side ? cursor : top + (lines - column.count) * line / 2;
+        int y = side ? cursor : top;
         for (int i = 0; i < column.count; ++i, y += line) {
             const auto& row = column.rows[i];
             ui::Text(dc, {x, y, x + column.labelWidth, y + line}, labelFont(row.group),
@@ -354,4 +361,12 @@ OverlaySize RenderPreview(HWND monitor, HDC dc, RECT bounds, const MonitorConfig
     int thickness = IsSideTaskbar(g_taskbarEdge) ? g_curWidth : g_monitorHeight;
     return DrawReadings(dc, thickness, dpi, config, sample, theme, surface, bounds, true,
                         PreferSingleRow(config, thickness, dpi));
+}
+
+int PreviewRows(HWND monitor, const MonitorConfig& config) {
+    if (!PreferSingleRow(config, g_monitorHeight, ui::WindowDpi(monitor))) return 2;
+    HDC dc = GetDC(monitor);
+    auto size = RenderPreview(monitor, dc, {}, config);
+    ReleaseDC(monitor, dc);
+    return size.rows;
 }

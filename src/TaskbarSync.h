@@ -7,6 +7,7 @@ extern TaskbarEdge g_taskbarEdge;
 extern int g_availableLength; // Longest clear gap, or the full length until Explorer reports its layout.
 
 void InitTaskbarHooks(HWND hWnd);
+HWND SelectedTaskbar();
 void CleanupTaskbarHooks();
 void ShutdownTaskbarHooks();
 void SyncWithTaskbar(HWND hWnd);

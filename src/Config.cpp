@@ -145,6 +145,7 @@ static bool DeleteApprovalState() {
 }
 
 void SetDefaults() {
+    g_config = MonitorConfig{};
     g_config.showNet         = true;
     g_config.showCPU         = true;
     g_config.showGPU         = true;
@@ -221,6 +222,43 @@ void LoadConfig() {
         ReadBool(L"ShowDisk", g_config.showDisk);
         ReadBool(L"ShowBattery", g_config.showBattery);
         ReadBool(L"ShowUptime", g_config.showUptime);
+        auto readBinary = [&](const wchar_t* name, auto& value) {
+            auto copy = value;
+            DWORD size = sizeof(copy), type = 0;
+            if (RegQueryValueExW(hKey, name, nullptr, &type, (BYTE*)&copy, &size) == ERROR_SUCCESS &&
+                type == REG_BINARY && size == sizeof(copy)) { value = copy; return true; }
+            return false;
+        };
+        // Earlier builds stored nine groups; expand the three paired readings in place.
+        using Groups = std::array<DWORD, 9>;
+        auto expand = [](const Groups& groups) {
+            if (!ValidOrder(groups)) return defaultOrder;
+            constexpr DWORD first[] = {Series::Upload, Series::Cpu, Series::Gpu, Series::Ram, Series::Battery,
+                Series::CpuTemp, Series::GpuTemp, Series::DiskActivity, Series::Uptime};
+            ReadingOrder result{};
+            int n = 0;
+            for (auto id : groups) {
+                result[n++] = first[id];
+                if (id == 0 || id == 3 || id == 7) result[n++] = first[id]+1;
+            }
+            return result;
+        };
+        Groups oldOrder{};
+        if (!readBinary(L"ReadingOrderV2", g_config.order) && readBinary(L"ReadingOrder", oldOrder))
+            g_config.order = expand(oldOrder);
+        if (!ValidOrder(g_config.order)) g_config.order = defaultOrder;
+        const auto defaults = g_config.profiles;
+        struct OldProfile { DWORD visible, rows, interval; Groups order; };
+        std::array<OldProfile, 3> old{};
+        if (!readBinary(L"ProfilesV2", g_config.profiles) && readBinary(L"ProfilesV1", old)) {
+            for (size_t i = 0; i < old.size(); ++i)
+                g_config.profiles[i] = {old[i].visible, old[i].rows, old[i].interval, expand(old[i].order)};
+        }
+        for (size_t i = 0; i < defaults.size(); ++i)
+            if (!g_config.profiles[i].Valid()) g_config.profiles[i] = defaults[i];
+        readBinary(L"AlertLimits", g_config.alerts);
+        for (size_t i = 0; i < g_config.alerts.size(); ++i)
+            if (g_config.alerts[i] < 0 || g_config.alerts[i] > (i < 2 ? 100 : 150)) g_config.alerts[i] = 0;
 
         ReadDword(L"Alignment", g_config.alignment);
         ReadDword(L"RowMode", g_config.rowMode);
@@ -265,6 +303,7 @@ void LoadConfig() {
         };
         ReadString(L"TargetDrive", g_config.targetDrive, 8);
         ReadString(L"FontFamily", g_config.fontFamily, 64);
+        ReadString(L"Display", g_config.display, CCHDEVICENAME);
 
         RegCloseKey(hKey);
     }
@@ -313,6 +352,10 @@ bool SaveConfig(HWND owner) {
         WriteBool(L"ShowDisk", g_config.showDisk);
         WriteBool(L"ShowBattery", g_config.showBattery);
         WriteBool(L"ShowUptime", g_config.showUptime);
+        WriteValue(L"ReadingOrderV2", REG_BINARY, (const BYTE*)&g_config.order, sizeof(g_config.order));
+        WriteValue(L"ProfilesV2", REG_BINARY, (const BYTE*)&g_config.profiles, sizeof(g_config.profiles));
+        WriteValue(L"AlertLimits", REG_BINARY, (const BYTE*)&g_config.alerts, sizeof(g_config.alerts));
+        WriteValue(L"Display", REG_SZ, (const BYTE*)g_config.display, (DWORD)((wcslen(g_config.display)+1)*sizeof(wchar_t)));
 
         WriteDword(L"Alignment", (DWORD)g_config.alignment);
         WriteDword(L"RowMode", (DWORD)g_config.rowMode);

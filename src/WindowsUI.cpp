@@ -40,7 +40,7 @@ void Fill(HDC dc, RECT rect, COLORREF color) {
     FillRect(dc, &rect, (HBRUSH)GetStockObject(DC_BRUSH));
 }
 
-void Box(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF border, int stroke) {
+bool GraphicsReady() {
     struct GraphicsSession {
         ULONG_PTR token = 0;
         GraphicsSession() {
@@ -50,7 +50,11 @@ void Box(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF border, int stro
         ~GraphicsSession() { if (token) Gdiplus::GdiplusShutdown(token); }
     };
     static GraphicsSession session;
-    if (!session.token) {
+    return session.token != 0;
+}
+
+void Box(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF border, int stroke) {
+    if (!GraphicsReady()) {
         if (fill != CLR_INVALID) Fill(dc, rect, fill);
         if (border != CLR_INVALID) {
             SetDCBrushColor(dc, border);
@@ -324,17 +328,42 @@ struct TrayItem {
     wchar_t label[32];
 };
 
+struct TrayPopup {
+    Style style;
+    DrawMenuHeader drawHeader;
+    HWND window = nullptr;
+    RECT header{};
+};
+static TrayPopup* activePopup;
+
+void RefreshTrayHeader() {
+    auto* popup = activePopup;
+    if (!popup || !IsWindowVisible(popup->window) || IsRectEmpty(&popup->header)) return;
+    // The menu owns its background. Replace only the header, leaving hover and focus intact.
+    if (HDC dc = GetDC(popup->window)) {
+        popup->drawHeader(dc, popup->header, popup->style);
+        ReleaseDC(popup->window, dc);
+    }
+}
+
 static LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
-    const Style& style = *reinterpret_cast<Style*>(data);
+    auto& popup = *reinterpret_cast<TrayPopup*>(data);
+    const Style& style = popup.style;
+    if (msg == WM_ENTERIDLE && wp == MSGF_MENU) popup.window = (HWND)lp;
     if (msg == WM_MEASUREITEM && !wp) {
         auto& measure = *reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
-        measure.itemWidth = style.px(200);
-        measure.itemHeight = style.px(measure.itemID ? 34 : 9);
+        measure.itemWidth = style.px(320);
+        measure.itemHeight = style.px(measure.itemID ? 34 : measure.itemData ? 9 : 243);
         return TRUE;
     }
     if (msg == WM_DRAWITEM && !wp) {
         const auto& draw = *reinterpret_cast<DRAWITEMSTRUCT*>(lp);
         RECT r = draw.rcItem;
+        if (!draw.itemData) {
+            popup.header = r;
+            popup.drawHeader(draw.hDC, r, style);
+            return TRUE;
+        }
         Fill(draw.hDC, r, style.card);
         if (!draw.itemID) {
             int y = (r.top + r.bottom) / 2;
@@ -356,7 +385,7 @@ static LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-UINT ShowTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool clickThrough) {
+UINT TrackTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool clickThrough, DrawMenuHeader drawHeader) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
     TrayItem items[] = {
@@ -367,12 +396,24 @@ UINT ShowTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool clickT
         {{}, 0, nullptr, L""},
         {{}, ID_TRAY_EXIT, L"\xe7e8", L"Exit Monitor"}
     };
-    Style style;
+    TrayPopup popup{{}, drawHeader};
+    auto& style = popup.style;
     style.SetTheme(nullptr, mode);
-    bool custom = !style.highContrast && SetWindowSubclass(owner, MenuProc, 1, (DWORD_PTR)&style);
+    bool header = SetWindowSubclass(owner, MenuProc, 1, (DWORD_PTR)&popup);
+    bool custom = header && !style.highContrast;
     HBRUSH background = nullptr;
+    if (header) {
+        UINT dpi = WindowDpi(owner);
+        MONITORINFO monitor{sizeof(monitor)};
+        if (GetMonitorInfoW(MonitorFromRect(&icon, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            auto& work = monitor.rcWork;
+            dpi = std::min({dpi, UINT(MulDiv(work.bottom-work.top, 96, 446)), UINT(MulDiv(work.right-work.left, 96, 356))});
+        }
+        style.SetDpi(nullptr, dpi, 20);
+        AppendMenuW(menu, MF_OWNERDRAW | MF_SEPARATOR, 0, nullptr);
+        activePopup = &popup;
+    }
     if (custom) {
-        style.SetDpi(nullptr, WindowDpi(owner), 20);
         background = CreateSolidBrush(style.card);
         MENUINFO info = {sizeof(info), MIM_BACKGROUND, 0, 0, background};
         SetMenuInfo(menu, &info);
@@ -402,7 +443,8 @@ UINT ShowTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool clickT
     TPMPARAMS params = {sizeof(params), icon};
     UINT command = TrackPopupMenuEx(menu, flags, anchor.x, anchor.y, owner, &params);
     PostMessageW(owner, WM_NULL, 0, 0);
-    if (custom) RemoveWindowSubclass(owner, MenuProc, 1);
+    activePopup = nullptr;
+    if (header) RemoveWindowSubclass(owner, MenuProc, 1);
     DestroyMenu(menu);
     if (background) DeleteObject(background);
     style.ClearFonts();

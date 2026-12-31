@@ -3,11 +3,13 @@
 #include "Config.h"
 #include "Theme.h"
 #include "Renderer.h"
+#include "Activity.h"
 #include "Metrics.h"
 #include "TemperatureEstimate.h"
 #include "Elevation.h"
 #include <algorithm>
 #include <iterator>
+#include <string>
 #include "TaskbarSync.h"
 #include "Resource.h"
 #include "WindowsUI.h"
@@ -19,7 +21,12 @@
 #define IDC_TAB_2           (IDC_TAB_BTN_BASE + 2) // Typography
 #define IDC_TAB_3           (IDC_TAB_BTN_BASE + 3) // Colors and Theme
 #define IDC_TAB_4           (IDC_TAB_BTN_BASE + 4) // Advanced
-#define IDC_TAB_5           (IDC_TAB_BTN_BASE + 5) // Temperatures
+#define IDC_TAB_LAST        (IDC_TAB_BTN_BASE + 8)
+#define IDC_PROFILE         1067
+#define IDC_LOAD_PROFILE    1068
+#define IDC_STORE_PROFILE   1069
+#define IDC_ORDER_LABEL     1072
+#define IDC_ALERT_NOTE      1073
 
 // Label IDs
 #define IDC_LBL_DRIVE       1101
@@ -55,7 +62,8 @@
 
 HWND g_hSettingsWnd = NULL;
 static HWND g_hOwnerWnd = NULL;
-static int g_currentTab = 0;
+static constexpr int DashboardPage = 8;
+static int g_currentTab = DashboardPage;
 static int g_settingsThemeMode = 0;
 static AutostartStatus s_autostartStatusAtOpen = AUTOSTART_UNAVAILABLE;
 static bool s_autostartCheckboxDirty = false;
@@ -71,13 +79,19 @@ static int Y(int value) { return MulDiv(value, pageHeight, 560); }
 
 struct Page { const wchar_t *title, *icon, *description; };
 static const Page pages[] = {
-    {L"Metrics", L"\xe9d2", L"Start with a preset or select readings below. ~ marks an estimate."},
+    {L"Metrics", L"\xe9d5", L"Start with a preset or select readings below. ~ marks an estimate."},
     {L"Position", L"\xe7c2", L"Automatic uses one row on short taskbars when space allows."},
     {L"Text", L"\xe8d2", L"Choose a font for taskbar labels and values."},
     {L"Colors", L"\xe790", L"Choose a color scheme for the taskbar monitor."},
     {L"System", L"\xe713", L"Manage startup, updates, and how the monitor responds to clicks."},
-    {L"Temperatures", L"\xe9ca", L"Check the sensors that measure CPU and GPU temperatures."}
+    {L"Temperatures", L"\xe9ca", L"Check the sensors that measure CPU and GPU temperatures."},
+    {L"Activity", L"\xe9d9", L"Windows alerts fire when a reading reaches its limit. Set 0 to turn one off."},
+    {L"Profiles", L"\xe8fd", L"Profiles store readings, their order, row count and refresh interval."},
+    {L"Dashboard", L"\xe9d2", L"Live readings for the last 60 seconds. ~ marks an estimated temperature."}
 };
+// Creation order also controls arrow-key navigation in the radio group.
+static constexpr int sidebar[] = {DashboardPage, 0, 1, 2, 3, 4, 5, 6, 7};
+static_assert(_countof(sidebar) == _countof(pages));
 struct Reading { int id; const wchar_t* name; bool MonitorConfig::*visible; bool essentials, performance; };
 static const Reading readings[] = {
     {IDC_CHK_NET, L"Network speed", &MonitorConfig::showNet, true, false},
@@ -90,6 +104,226 @@ static const Reading readings[] = {
     {IDC_CHK_DISK, L"Disk activity and free space", &MonitorConfig::showDisk, false, true},
     {IDC_CHK_UPTIME, L"Uptime", &MonitorConfig::showUptime, false, false}
 };
+static ReadingOrder order;
+static std::array<ReadingProfile, 3> profiles;
+static std::vector<std::wstring> displays;
+
+static MonitorConfig ReadSettings(HWND hwnd);
+static constexpr UINT_PTR TileTimer = 1;
+static struct {
+    RECT slots[Series::Count]{}; // Fixed hit targets, even while their buttons are moving.
+    POINT from[Series::Count]{}, grab{};
+    int dragged = -1, drop = -1;
+    ULONGLONG started = 0;
+    BOOL animate = FALSE;
+    bool composing = false;
+} tiles;
+
+static void SwapTiles(ReadingOrder& layout, int a, int b) {
+    if (a >= 0 && b >= 0 && a != b)
+        std::iter_swap(std::find(layout.begin(), layout.end(), a), std::find(layout.begin(), layout.end(), b));
+}
+
+static RECT DraftBounds(HWND hwnd) {
+    RECT r;
+    GetClientRect(hwnd, &r);
+    return {Px(224), Y(422), r.right - Px(28), Y(480)};
+}
+
+static void StopTileMotion(HWND hwnd) {
+    if (tiles.started) KillTimer(hwnd, TileTimer);
+    tiles.started = 0;
+    if (!tiles.composing) return;
+    HWND held = tiles.dragged < 0 ? nullptr : GetDlgItem(hwnd, IDC_TILE + tiles.dragged);
+    tiles.dragged = tiles.drop = -1;
+    if (held && GetCapture() == held) ReleaseCapture();
+    // Restore the native tab order after raising the moving buttons.
+    HWND previous = GetDlgItem(hwnd, IDC_ORDER_LABEL);
+    for (int i = 0; i < Series::Count; ++i) {
+        HWND tile = GetDlgItem(hwnd, IDC_TILE + i);
+        if (GetWindow(tile, GW_HWNDPREV) != previous)
+            SetWindowPos(tile, previous, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        previous = tile;
+    }
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & ~WS_EX_COMPOSITED);
+    tiles.composing = false;
+}
+
+static void LayoutTiles(HWND hwnd) {
+    StopTileMotion(hwnd);
+    auto c = ReadSettings(hwnd);
+    const bool enabled[] = {c.showCPU,c.showGPU,c.showCPUTemp,c.showGPUTemp,c.showNet,c.showNet,
+                            c.showRAM,c.showRAM,c.showDisk,c.showDisk,c.showBattery,c.showUptime};
+    static_assert(_countof(enabled) == Series::Count);
+    int n = int(std::count(std::begin(enabled), std::end(enabled), true));
+    RECT bounds = DraftBounds(hwnd);
+    bool side = IsSideTaskbar(g_taskbarEdge);
+    bool paired = !side && (c.rowMode == ROW_TWO || (c.rowMode == ROW_AUTO && PreviewRows(g_hOwnerWnd, c) == 2));
+    int columns = paired ? (n + 1) / 2 : std::min(n, 6);
+    int gap = Px(5), width = std::min(Px(140), int(bounds.right - bounds.left + gap) / std::max(columns, 1));
+    int i = 0;
+    for (auto id : order) {
+        HWND tile = GetDlgItem(hwnd, IDC_TILE + id);
+        RECT& slot = tiles.slots[id];
+        SetRectEmpty(&slot);
+        if (enabled[id]) {
+            int x = paired ? i / 2 : i % columns, y = paired ? i % 2 : i / columns;
+            slot = {0, 0, width - gap, Y(58)};
+            OffsetRect(&slot, bounds.left + x * width, Y(296 + y * 62));
+            MoveWindow(tile, slot.left, slot.top, width - gap, Y(58), FALSE);
+            ++i;
+        }
+        ShowWindow(tile, enabled[id] ? SW_SHOWNA : SW_HIDE);
+    }
+    SetDlgItemTextW(hwnd, IDC_ORDER_LABEL, !n ? L"Select readings in Metrics to arrange them here." :
+        side ? L"Drag to swap, or use arrow keys. Side taskbars read from left to right here." :
+        !paired && n > 6 ? L"Drag to swap, or use arrow keys. One row wraps here for editing." :
+        L"Drag two readings to swap them, or use the arrow keys. Values are examples.");
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+static int TileAt(POINT pt, int except) {
+    for (int i = 0; i < Series::Count; ++i)
+        if (i != except && PtInRect(&tiles.slots[i], pt)) return i;
+    return -1;
+}
+
+static void AdvanceTiles(HWND hwnd) {
+    if (!tiles.started) return;
+    const double remaining = std::max(0.0, 1.0 - (GetTickCount64() - tiles.started) / 165.0);
+    const double weight = remaining * remaining * remaining;
+    for (int i = 0; i < Series::Count; ++i) {
+        if (i == tiles.dragged || IsRectEmpty(&tiles.slots[i])) continue;
+        const RECT& end = tiles.slots[i == tiles.drop ? tiles.dragged : i];
+        POINT start = tiles.from[i];
+        if (start.x == end.left && start.y == end.top) continue;
+        SetWindowPos(GetDlgItem(hwnd, IDC_TILE + i), nullptr,
+                     end.left + lround((start.x - end.left) * weight),
+                     end.top + lround((start.y - end.top) * weight), 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    }
+    if (!remaining) {
+        KillTimer(hwnd, TileTimer);
+        tiles.started = 0;
+        if (tiles.dragged < 0) StopTileMotion(hwnd);
+    }
+}
+
+static void SlideTiles(HWND hwnd) {
+    // A fast drag can reverse a slide halfway through. Start from the current frame.
+    for (int i = 0; i < Series::Count; ++i) {
+        if (IsRectEmpty(&tiles.slots[i])) continue;
+        POINT& origin = tiles.from[i];
+        origin = {};
+        MapWindowPoints(GetDlgItem(hwnd, IDC_TILE + i), hwnd, &origin, 1);
+    }
+    RECT bounds = DraftBounds(hwnd);
+    InvalidateRect(hwnd, &bounds, FALSE);
+    if (tiles.animate && (tiles.started || SetTimer(hwnd, TileTimer, USER_TIMER_MINIMUM, nullptr))) {
+        tiles.started = GetTickCount64();
+    } else {
+        tiles.started = 1;
+        AdvanceTiles(hwnd);
+    }
+}
+
+static void EndTileDrag(HWND hwnd, int target) {
+    int id = tiles.dragged;
+    HWND tile = GetDlgItem(hwnd, IDC_TILE + id);
+    if (target >= 0) {
+        SwapTiles(order, id, target);
+        std::swap(tiles.slots[id], tiles.slots[target]);
+    }
+    if (tiles.drop >= 0) InvalidateRect(GetDlgItem(hwnd, IDC_TILE + tiles.drop), nullptr, FALSE);
+    tiles.dragged = tiles.drop = -1;
+    if (GetCapture() == tile) ReleaseCapture();
+    InvalidateRect(tile, nullptr, FALSE);
+    SlideTiles(hwnd);
+}
+
+static LRESULT CALLBACK TileProc(HWND tile, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    HWND hwnd = GetParent(tile);
+    int id = GetDlgCtrlID(tile) - IDC_TILE;
+    if (msg == WM_GETDLGCODE) return DLGC_WANTARROWS | (tiles.dragged == id ? DLGC_WANTALLKEYS : 0);
+    if (msg == WM_SETCURSOR) { SetCursor(LoadCursor(nullptr, IDC_SIZEALL)); return TRUE; }
+    POINT pt{short(LOWORD(lp)), short(HIWORD(lp))};
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+        SetFocus(tile);
+        SetCapture(tile);
+        if (GetCapture() != tile) return 0;
+        tiles.dragged = id;
+        tiles.grab = pt;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &tiles.animate, 0);
+        // Composite the overlapping native controls only for the duration of the drag.
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_COMPOSITED);
+        tiles.composing = true;
+        SetWindowPos(tile, GetDlgItem(hwnd, IDC_ORDER_LABEL), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        InvalidateRect(tile, nullptr, FALSE);
+        return 0;
+    }
+    if (tiles.dragged == id && (msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE ||
+                                (msg == WM_KEYDOWN && wp == VK_ESCAPE))) {
+        EndTileDrag(hwnd, -1);
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && wp >= VK_LEFT && wp <= VK_DOWN) {
+        if (tiles.dragged >= 0) return 0;
+        RECT r = tiles.slots[id];
+        pt = {(r.left + r.right)/2, (r.top + r.bottom)/2};
+        if (wp == VK_LEFT || wp == VK_RIGHT) pt.x += (wp == VK_LEFT ? -1 : 1) * (r.right - r.left + Px(5));
+        else pt.y += (wp == VK_UP ? -1 : 1) * Y(62);
+        SwapTiles(order, id, TileAt(pt, id));
+        LayoutTiles(hwnd);
+        return 0;
+    }
+    if (tiles.dragged == id && (msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP)) {
+        MapWindowPoints(tile, hwnd, &pt, 1);
+        int target = TileAt(pt, id);
+        if (msg == WM_LBUTTONUP) {
+            EndTileDrag(hwnd, target);
+            return 0;
+        }
+        const RECT r = tiles.slots[id], bounds = DraftBounds(hwnd);
+        LONG x = std::clamp(pt.x - tiles.grab.x, bounds.left, bounds.right - (r.right - r.left));
+        LONG y = std::clamp(pt.y - tiles.grab.y, LONG(Y(296)), LONG(Y(358)));
+        SetWindowPos(tile, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+        if (target != tiles.drop) {
+            if (tiles.drop >= 0) InvalidateRect(GetDlgItem(hwnd, IDC_TILE + tiles.drop), nullptr, FALSE);
+            tiles.drop = target;
+            if (target >= 0) {
+                HWND other = GetDlgItem(hwnd, IDC_TILE + target);
+                SetWindowPos(other, tile, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                InvalidateRect(other, nullptr, FALSE);
+            }
+            SlideTiles(hwnd);
+        }
+        return 0;
+    }
+    return DefSubclassProc(tile, msg, wp, lp);
+}
+
+static void PopulateDisplays(HWND combo, std::wstring selected) {
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    displays = {L""};
+    SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)L"Primary display");
+    for (HWND bar = nullptr; (bar = FindWindowExW(nullptr, bar, L"Shell_SecondaryTrayWnd", nullptr)); ) {
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONULL), &info)) continue;
+        displays.emplace_back(info.szDevice);
+        wchar_t name[96];
+        auto& r = info.rcMonitor;
+        const auto* slash = wcsrchr(info.szDevice, L'\\');
+        swprintf_s(name, L"%ls (%ld \u00d7 %ld)", slash ? slash + 1 : info.szDevice, r.right-r.left, r.bottom-r.top);
+        SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)name);
+    }
+    auto index = std::find(displays.begin(), displays.end(), selected) - displays.begin();
+    if (index == (int)displays.size()) {
+        displays.push_back(selected);
+        SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)L"Offline (using primary)");
+    }
+    SendMessageW(combo, CB_SETCURSEL, index, 0);
+}
 struct Row {
     int page, top, label, id;
     const wchar_t *name, *icon;
@@ -121,14 +355,20 @@ static const Row rows[] = {
     {4, 224, 0, IDC_CHK_AUTOSTART, L"Start with Windows", L"\xe7e8", 0},
     {4, 308, 0, IDC_CHK_CLICKTHROUGH, L"Let clicks pass through to the taskbar", L"\xe962", 0},
     {4, 372, 0, IDC_CHK_AUTOUPDATE, L"Check for updates automatically", L"\xe72c", 0},
-    {5, 314, 0, IDC_CHK_HARDWARE_SENSORS, L"Use built-in hardware sensors", L"\xe9d9", 0}
+    {5, 314, 0, IDC_CHK_HARDWARE_SENSORS, L"Use built-in hardware sensors", L"\xe9d9", 0},
+    {6, 92, 1132, IDC_ALERT_CPU, L"CPU usage limit (%)", L"\xe950", 112},
+    {6, 156, 1133, IDC_ALERT_GPU, L"GPU usage limit (%)", L"\xe7f4", 112},
+    {6, 220, 1134, IDC_ALERT_CPU_TEMP, L"CPU temperature limit (\u00b0C)", L"\xe9ca", 112},
+    {6, 284, 1135, IDC_ALERT_GPU_TEMP, L"GPU temperature limit (\u00b0C)", L"\xe9ca", 112},
+    {7, 92, 1136, IDC_DISPLAY, L"Taskbar display", L"\xe7f4", 236},
+    {7, 156, 1137, IDC_PROFILE, L"Profile", L"\xe8fd", 236}
 };
 static const wchar_t* swatches[] = {L"Labels", L"Values", L"Upload", L"Download", L"Dividers", L"Background"};
 static const COLORREF* swatchColors[] = {&s_colLabel, &s_colValue, &s_colNetUp, &s_colNetDown, &s_colDivider, &s_colBg};
 
 static bool IsNumberField(int id) {
     return id == IDC_EDIT_OFFSETX || id == IDC_EDIT_OFFSETY || id == IDC_EDIT_SPACING ||
-           id == IDC_EDIT_FONTSIZE || id == IDC_EDIT_RATE;
+           id == IDC_EDIT_FONTSIZE || id == IDC_EDIT_RATE || (id >= IDC_ALERT_CPU && id <= IDC_ALERT_GPU_TEMP);
 }
 
 static void DrawField(HDC dc, HWND combo) {
@@ -175,8 +415,8 @@ static void CreateControls(HWND hwnd) {
     auto button = [&](int id, const wchar_t* name) { add(id, L"BUTTON", name, WS_TABSTOP | BS_PUSHBUTTON); };
     label(IDC_PAGE_TITLE, L"");
     label(IDC_PAGE_DESCRIPTION, L"");
-    for (int i = 0; i < _countof(pages); ++i)
-        add(IDC_TAB_BTN_BASE + i, L"BUTTON", pages[i].title, BS_AUTORADIOBUTTON | (i == 0 ? WS_GROUP | WS_TABSTOP : 0));
+    for (int i : sidebar)
+        add(IDC_TAB_BTN_BASE + i, L"BUTTON", pages[i].title, BS_AUTORADIOBUTTON | (i == DashboardPage ? WS_GROUP | WS_TABSTOP : 0));
     add(IDC_BTN_ESSENTIALS, L"BUTTON", L"Essentials", WS_GROUP | WS_TABSTOP | BS_PUSHBUTTON);
     button(IDC_BTN_PERFORMANCE, L"Performance");
     button(IDC_BTN_ALL_READINGS, L"All readings");
@@ -208,6 +448,14 @@ static void CreateControls(HWND hwnd) {
     add(IDC_LBL_SENSOR_STATUS, L"STATIC", L"", SS_LEFT | SS_NOPREFIX);
     button(IDC_BTN_SENSOR_ELEVATE, L"Enable sensor access");
     button(IDC_BTN_SENSOR_USE, L"Use detected readings");
+    label(IDC_ALERT_NOTE, L"Temperature alerts require measured readings. Enable sensors in Temperatures.");
+    button(IDC_LOAD_PROFILE, L"Load profile");
+    button(IDC_STORE_PROFILE, L"Store current");
+    label(IDC_ORDER_LABEL, L"");
+    for (int i = 0; i < Series::Count; ++i) {
+        HWND tile = add(IDC_TILE + i, L"BUTTON", Series::titles[i], WS_TABSTOP | BS_PUSHBUTTON | WS_CLIPSIBLINGS);
+        SetWindowSubclass(tile, TileProc, 1, 0);
+    }
     button(IDC_BTN_DEFAULTS, L"Reset to defaults");
     button(IDC_BTN_APPLY, L"Apply");
     button(IDC_BTN_CANCEL, L"Cancel");
@@ -218,6 +466,12 @@ static int PaneRight(int right, int page) {
     // Leave a full-height preview beside the controls on a side taskbar.
     if (page > 3 || !IsSideTaskbar(g_taskbarEdge)) return right;
     return std::max(Px(224 + 464), right - Px(84));
+}
+
+static RECT DashboardBounds(HWND hwnd) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    return {Px(224), Y(92), client.right - Px(28), Y(480)};
 }
 
 static void LayoutSettingsControls(HWND hwnd, UINT dpi) {
@@ -240,8 +494,8 @@ static void LayoutSettingsControls(HWND hwnd, UINT dpi) {
     };
     place(IDC_PAGE_TITLE, left, Y(80) - Px(60), end - left, Px(60) - Px(22));
     place(IDC_PAGE_DESCRIPTION, left, Y(80) - Px(22), end - left, Px(22));
-    for (int i = 0; i < _countof(pages); ++i)
-        place(IDC_TAB_BTN_BASE + i, Px(12), Y(96) + Px(i * 40), Px(188), Px(36));
+    for (int i = 0; i < _countof(sidebar); ++i)
+        place(IDC_TAB_BTN_BASE + sidebar[i], Px(12), Y(96 + i * 40), Px(188), Y(36));
     int presetStep = (w + Px(8)) / 3;
     for (int i = 0; i < 3; ++i)
         place(IDC_BTN_ESSENTIALS + i, left + i * presetStep, Y(108) - Px(16), presetStep - Px(8), Px(32));
@@ -290,6 +544,13 @@ static void LayoutSettingsControls(HWND hwnd, UINT dpi) {
     for (int i = 0; i < _countof(swatches); ++i)
         place(IDC_BTN_COL_LABEL + i, left + (i % 2) * (w / 2 + Px(4)), Y(288 + i / 2 * 46) - swatchHeight / 2, w / 2 - Px(4), swatchHeight);
     const int full = end - left;
+    place(IDC_ALERT_NOTE, left, Y(356), full, Px(22));
+    place(IDC_LOAD_PROFILE, left, Y(242)-Px(16), full/2-Px(4), Px(32));
+    place(IDC_STORE_PROFILE, left+full/2+Px(4), Y(242)-Px(16), full/2-Px(4), Px(32));
+    place(IDC_ORDER_LABEL, left, Y(265), full, Y(30));
+    SendDlgItemMessageW(hwnd, IDC_ORDER_LABEL, WM_SETFONT, (WPARAM)style.caption, FALSE);
+    if (g_currentTab == 7) LayoutTiles(hwnd);
+    SendDlgItemMessageW(hwnd, IDC_ALERT_NOTE, WM_SETFONT, (WPARAM)style.caption, FALSE);
     place(IDC_LBL_AUTOSTART_STATUS, left + Px(52), Y(279), full - Px(68), Y(22));
     place(IDC_LBL_SENSOR_NOTE, left, Y(92), full, Y(28));
     place(IDC_BTN_SENSOR_NOTICES, left, Y(148) - Px(16), full / 2 - Px(4), Px(32));
@@ -319,7 +580,10 @@ static void UpdatePositionControls(HWND hwnd, int alignment) {
     SetDlgItemTextW(hwnd, IDC_LBL_OFFSETY, side ? L"Horizontal nudge (px)" : L"Vertical nudge (px)");
 }
 
+static void UpdateSensorStatus(HWND hWnd);
+
 static void ShowTabControls(HWND hwnd, int page) {
+    if (g_currentTab == 7) StopTileMotion(hwnd);
     g_currentTab = page;
     auto show = [hwnd](int id, bool visible) { ShowWindow(GetDlgItem(hwnd, id), visible ? SW_SHOWNA : SW_HIDE); };
     SetDlgItemTextW(hwnd, IDC_PAGE_TITLE, pages[page].title);
@@ -327,7 +591,13 @@ static void ShowTabControls(HWND hwnd, int page) {
         ? L"Readings stack on side taskbars. Rows apply at the top and bottom." : pages[page].description);
     for (int id : {IDC_PAGE_TITLE, IDC_PAGE_DESCRIPTION, IDC_BTN_DEFAULTS, IDC_BTN_APPLY, IDC_BTN_CANCEL, IDC_BTN_SAVE}) show(id, true);
     for (int i = 0; i < _countof(pages); ++i) show(IDC_TAB_BTN_BASE + i, true);
-    CheckRadioButton(hwnd, IDC_TAB_0, IDC_TAB_5, IDC_TAB_BTN_BASE + page);
+    CheckRadioButton(hwnd, IDC_TAB_0, IDC_TAB_LAST, IDC_TAB_BTN_BASE + page);
+    show(IDC_ALERT_NOTE, page == 6);
+    for (int id : {IDC_LOAD_PROFILE, IDC_STORE_PROFILE, IDC_ORDER_LABEL}) show(id, page == 7);
+    if (page == 7) LayoutTiles(hwnd);
+    else for (int i = 0; i < Series::Count; ++i) show(IDC_TILE + i, false);
+    SetDashboardPage(page == DashboardPage ? hwnd : nullptr, DashboardBounds(hwnd));
+    if (page == 5) UpdateSensorStatus(hwnd);
     for (int id = IDC_BTN_ESSENTIALS; id <= IDC_BTN_ALL_READINGS; ++id) show(id, page == 0);
     for (const auto& item : readings) show(item.id, page == 0);
     for (const auto& row : rows) {
@@ -364,6 +634,11 @@ static MonitorConfig ReadSettings(HWND hwnd) {
     if (config.useLibreHardware != g_config.useLibreHardware) config.temperatureChoiceMade = true;
     config.settingsTheme = g_settingsThemeMode;
     config.autoUpdate = checked(IDC_CHK_AUTOUPDATE);
+    config.order = order;
+    config.profiles = profiles;
+    int display = selected(IDC_DISPLAY);
+    if (display >= 0 && display < (int)displays.size()) wcscpy_s(config.display, displays[display].c_str());
+    for (int i = 0; i < 4; ++i) config.alerts[i] = std::clamp(number(IDC_ALERT_CPU + i), 0, i < 2 ? 100 : 150);
 
     wchar_t drive[32];
     if (GetDlgItemTextW(hwnd, IDC_COMBO_DRIVE, drive, _countof(drive))) config.targetDrive[0] = drive[0];
@@ -428,7 +703,15 @@ static void DrawPage(HWND hwnd, HDC dc) {
     RECT client;
     GetClientRect(hwnd, &client);
     const int left = Px(224), end = client.right - Px(28), right = PaneRight(end, g_currentTab);
-    ui::Fill(dc, client, style.window);
+    // A taskbar layout change can invalidate the whole window between samples.
+    // Leave the previous chart visible until the new frame is ready.
+    if (g_currentTab == DashboardPage) {
+        RECT r = DashboardBounds(hwnd);
+        int saved = SaveDC(dc);
+        if (saved) ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+        ui::Fill(dc, client, style.window);
+        if (saved) RestoreDC(dc, saved);
+    } else ui::Fill(dc, client, style.window);
     HICON icon = s_logo ? s_logo : (HICON)GetClassLongPtrW(hwnd, GCLP_HICON);
     DrawIconEx(dc, Px(20), Px(26), icon, Px(40), Px(40), 0, NULL, DI_NORMAL);
     ui::Text(dc, {Px(72), Px(24), Px(208), Px(46)}, style.strong, style.text, L"TaskbarMonitor");
@@ -455,6 +738,13 @@ static void DrawPage(HWND hwnd, HDC dc) {
         }
     }
     if (g_currentTab <= 3) DrawPreview(hwnd, dc, left, right, end);
+    RECT preview = DraftBounds(hwnd);
+    if (g_currentTab == 7 && RectVisible(dc, &preview)) {
+        auto draft = ReadSettings(hwnd);
+        SwapTiles(draft.order, tiles.dragged, tiles.drop);
+        RenderPreview(g_hOwnerWnd, dc, preview, draft);
+    }
+    if (g_currentTab == DashboardPage) DrawDashboard(dc, DashboardBounds(hwnd), style);
     ui::Fill(dc, {left, client.bottom - Y(68), end, client.bottom - Y(68) + 1}, style.edge);
 }
 
@@ -467,7 +757,24 @@ static void DrawButton(const NMCUSTOMDRAW& draw) {
     bool hot = draw.uItemState & CDIS_HOT, down = draw.uItemState & CDIS_SELECTED;
     bool enabled = IsWindowEnabled(button);
     COLORREF ink = enabled ? style.text : style.disabled;
-    if (id >= IDC_TAB_0 && id <= IDC_TAB_5) {
+    if (id >= IDC_TILE && id < IDC_TILE + Series::Count) {
+        int i = id - IDC_TILE;
+        static const wchar_t* names[] = {L"CPU",L"GPU",L"CPU temp",L"GPU temp",L"Upload",L"Download",L"RAM",L"Used",L"Disk",L"Free",L"Battery",L"Uptime"};
+        static const wchar_t* values[] = {L"28%",L"12%",L"54\u00b0C",L"49\u00b0C",L"2.6 Mbps",L"46.7 Mbps",L"46%",L"7.4 GB",L"5%",L"186 GB",L"76%",L"2h 35m"};
+        const wchar_t* value = values[i];
+        if (SendDlgItemMessageW(GetParent(button), IDC_COMBO_NETUNIT, CB_GETCURSEL, 0, 0) == NET_UNIT_BYTES) {
+            if (i == Series::Upload) value = L"317 KB/s";
+            if (i == Series::Download) value = L"5.6 MB/s";
+        }
+        bool active = i == tiles.dragged || i == tiles.drop;
+        ui::Fill(dc, r, style.window);
+        ui::Box(dc, r, Px(5), active ? style.selected : hot ? style.hover : style.card,
+                active ? style.accent : style.edge, active ? Px(2) : 1);
+        if (active && style.highContrast) ink = style.onAccent;
+        int mid = r.bottom / 2;
+        ui::Text(dc, {0,mid-Px(18),r.right,mid}, style.caption, active || style.highContrast ? ink : style.secondary, names[i], DT_CENTER);
+        ui::Text(dc, {0,mid,r.right,mid+Px(20)}, style.strong, ink, value, DT_CENTER);
+    } else if (id >= IDC_TAB_0 && id <= IDC_TAB_LAST) {
         const auto& page = pages[id - IDC_TAB_BTN_BASE];
         ui::Fill(dc, r, style.window);
         if (checked || hot || down) ui::Box(dc, r, Px(4), checked || down ? style.selected : style.hover);
@@ -636,7 +943,7 @@ static void UpdateSensorStatus(HWND hWnd) {
 }
 
 void RefreshHardwareSensorStatus() {
-    if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) UpdateSensorStatus(g_hSettingsWnd);
+    if (g_currentTab == 5 && IsWindow(g_hSettingsWnd)) UpdateSensorStatus(g_hSettingsWnd);
 }
 
 void ShowTemperatureSettings() {
@@ -659,6 +966,7 @@ static bool ApplyCurrentSettings(HWND hWnd) {
     SetDlgItemInt(hWnd, IDC_EDIT_SPACING, (UINT)g_config.itemSpacing, FALSE);
     SetDlgItemInt(hWnd, IDC_EDIT_FONTSIZE, (UINT)g_config.fontSize, FALSE);
     SetDlgItemInt(hWnd, IDC_EDIT_RATE, (UINT)g_config.refreshRateMs, FALSE);
+    for (int i = 0; i < 4; ++i) SetDlgItemInt(hWnd, IDC_ALERT_CPU + i, g_config.alerts[i], FALSE);
 
     if (!SaveConfig(hWnd)) {
         g_config = previous;
@@ -696,6 +1004,8 @@ static bool ApplyCurrentSettings(HWND hWnd) {
 static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_CREATE: {
+        order = g_config.order;
+        profiles = g_config.profiles;
         s_colLabel   = g_config.colLabel;
         s_colValue   = g_config.colValue;
         s_colNetUp   = g_config.colNetUp;
@@ -707,6 +1017,14 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
         style.SetTheme(hWnd, g_settingsThemeMode);
         CreateControls(hWnd);
         LayoutSettingsControls(hWnd, ui::WindowDpi(hWnd));
+        PopulateDisplays(GetDlgItem(hWnd, IDC_DISPLAY), g_config.display);
+        for (auto name : {L"Gaming", L"Work", L"Battery saver"})
+            SendDlgItemMessageW(hWnd, IDC_PROFILE, CB_ADDSTRING, 0, (LPARAM)name);
+        SendDlgItemMessageW(hWnd, IDC_PROFILE, CB_SETCURSEL, 0, 0);
+        for (int i = 0; i < 4; ++i) {
+            SetDlgItemInt(hWnd, IDC_ALERT_CPU + i, g_config.alerts[i], FALSE);
+            SendDlgItemMessageW(hWnd, IDC_ALERT_CPU + i, EM_LIMITTEXT, 3, 0);
+        }
         HWND hComboDrive = GetDlgItem(hWnd, IDC_COMBO_DRIVE);
         HWND hComboNetU = GetDlgItem(hWnd, IDC_COMBO_NETUNIT);
         HWND hComboRows = GetDlgItem(hWnd, IDC_COMBO_ROWS);
@@ -726,7 +1044,6 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
         CheckDlgButton(hWnd, IDC_CHK_HARDWARE_SENSORS, g_config.useLibreHardware ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(hWnd, IDC_CHK_AUTOUPDATE, g_config.autoUpdate ? BST_CHECKED : BST_UNCHECKED);
         s_sensorCheckPending = false;
-        UpdateSensorStatus(hWnd);
         s_autostartCheckboxDirty = false;
 
         DWORD drives = GetLogicalDrives();
@@ -794,7 +1111,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
 
         RefreshAutostartControls(hWnd, true);
         UpdateColorPickerAvailability(hWnd);
-        ShowTabControls(hWnd, 0);
+        ShowTabControls(hWnd, DashboardPage);
         break;
     }
 
@@ -804,6 +1121,12 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
         }
         return DefWindowProcW(hWnd, msg, wParam, lParam);
 
+    case WM_TIMER:
+        if (wParam == TileTimer) AdvanceTiles(hWnd);
+        return 0;
+    case WM_DISPLAYCHANGE:
+        PopulateDisplays(GetDlgItem(hWnd, IDC_DISPLAY), ReadSettings(hWnd).display);
+        return 0;
     case WM_TASKBAR_SYNC:
         UpdatePositionControls(hWnd, int(SendDlgItemMessageW(hWnd, IDC_COMBO_ALIGN, CB_GETCURSEL, 0, 0)));
         LayoutSettingsControls(hWnd, style.dpi);
@@ -814,6 +1137,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
         SetWindowPos(hWnd, NULL, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                      SWP_NOZORDER | SWP_NOACTIVATE);
         LayoutSettingsControls(hWnd, HIWORD(wParam));
+        if (g_currentTab == DashboardPage) SetDashboardPage(hWnd, DashboardBounds(hWnd));
         return 0;
     }
     case WM_THEMECHANGED:
@@ -841,7 +1165,10 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hWnd, &ps);
-        DrawPage(hWnd, dc);
+        RECT bounds = DashboardBounds(hWnd);
+        if (g_currentTab == DashboardPage && EqualRect(&ps.rcPaint, &bounds))
+            DrawDashboard(dc, bounds, style);
+        else DrawPage(hWnd, dc);
         EndPaint(hWnd, &ps);
         return 0;
     }
@@ -851,9 +1178,9 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
     case WM_CTLCOLORSTATIC: {
         int id = GetDlgCtrlID((HWND)lParam);
         bool note = id == IDC_PAGE_DESCRIPTION || id == IDC_LBL_PREVIEW_SIZE || id == IDC_LBL_AUTOSTART_STATUS ||
-                    id == IDC_LBL_COLOR_NOTE || id == IDC_LBL_SENSOR_NOTE;
+                    id == IDC_LBL_COLOR_NOTE || id == IDC_LBL_SENSOR_NOTE || id == IDC_ALERT_NOTE;
         bool card = id == IDC_LBL_SENSOR_STATUS || id == IDC_LBL_AUTOSTART_STATUS || id == IDC_LBL_ROWS ||
-                    (id >= IDC_LBL_DRIVE && id <= IDC_LBL_SETTINGSTHEME);
+                    (id >= IDC_LBL_DRIVE && id <= IDC_LBL_SETTINGSTHEME) || (id >= 1132 && id <= 1137);
         return ui::Background((HDC)wParam, card ? style.card : style.window, note ? style.secondary : style.text);
     }
     case WM_CTLCOLOREDIT:
@@ -876,6 +1203,27 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
 
     case WM_COMMAND: {
         int id = LOWORD(wParam);
+        if (id == IDC_LOAD_PROFILE || id == IDC_STORE_PROFILE) {
+            int index = int(SendDlgItemMessageW(hWnd, IDC_PROFILE, CB_GETCURSEL, 0, 0));
+            if (index < 0 || index >= (int)profiles.size()) return 0;
+            auto& p = profiles[index];
+            if (id == IDC_STORE_PROFILE) {
+                auto config = ReadSettings(hWnd);
+                p = {0, DWORD(config.rowMode), DWORD(config.refreshRateMs), order};
+                for (int i = 0; i < _countof(readings); ++i) if (config.*readings[i].visible) p.visible |= 1u << i;
+                SetDlgItemTextW(hWnd, IDC_PAGE_DESCRIPTION, L"Current settings copied to this profile. Click Apply to save.");
+            } else {
+                for (int i = 0; i < _countof(readings); ++i)
+                    CheckDlgButton(hWnd, readings[i].id, p.visible & (1u << i) ? BST_CHECKED : BST_UNCHECKED);
+                SetDlgItemInt(hWnd, IDC_EDIT_RATE, p.interval, FALSE);
+                SendDlgItemMessageW(hWnd, IDC_COMBO_ROWS, CB_SETCURSEL, p.rows, 0);
+                order = p.order;
+                LayoutTiles(hWnd);
+                UpdateMetricControls(hWnd);
+                SetDlgItemTextW(hWnd, IDC_PAGE_DESCRIPTION, L"Profile loaded. Click Apply to use this layout.");
+            }
+            return 0;
+        }
         if (IsNumberField(id) && (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS)) {
             InvalidateRect(hWnd, NULL, FALSE);
             return 0;
@@ -890,7 +1238,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
 
-        if (id >= IDC_TAB_0 && id <= IDC_TAB_5 && HIWORD(wParam) == BN_CLICKED) {
+        if (id >= IDC_TAB_0 && id <= IDC_TAB_LAST && HIWORD(wParam) == BN_CLICKED) {
             ShowTabControls(hWnd, id - IDC_TAB_BTN_BASE);
             return 0;
         }
@@ -981,6 +1329,9 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
         break;
 
     case WM_DESTROY:
+        StopTileMotion(hWnd);
+        SetDashboardPage(nullptr);
+        g_currentTab = DashboardPage;
         if (s_logo) DestroyIcon(s_logo);
         s_logo = nullptr;
         style.ClearFonts();
@@ -994,6 +1345,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
     }
     return 0;
 }
+
+void SetSettingsOwner(HWND owner) { g_hOwnerWnd = owner; }
 
 void OpenSettingsWindow(HINSTANCE hInstance, HWND hParentWnd) {
     g_hOwnerWnd = hParentWnd;

@@ -108,3 +108,9 @@
 #define IDC_BTN_SAVE         1051
 #define IDC_BTN_CANCEL       1052
 #define IDC_BTN_DEFAULTS     1053
+#define IDC_ALERT_CPU        1060
+#define IDC_ALERT_GPU        1061
+#define IDC_ALERT_CPU_TEMP   1062
+#define IDC_ALERT_GPU_TEMP   1063
+#define IDC_DISPLAY          1065
+#define IDC_TILE             1300

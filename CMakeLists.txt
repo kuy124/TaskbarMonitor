@@ -34,6 +34,7 @@ set(SOURCES
     src/Metrics.cpp
     src/Renderer.h
     src/Renderer.cpp
+    src/Activity.cpp
     src/TaskbarSync.h
     src/TaskbarPlacement.h
     src/TaskbarSync.cpp

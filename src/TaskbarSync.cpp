@@ -293,6 +293,18 @@ static void PlaceWindow(HWND hWnd, int x, int y, int width, int height, bool att
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
+HWND SelectedTaskbar() {
+    if (*g_config.display) {
+        for (HWND bar = nullptr; (bar = FindWindowExW(nullptr, bar, L"Shell_SecondaryTrayWnd", nullptr)); ) {
+            MONITORINFOEXW info{};
+            info.cbSize = sizeof(info);
+            if (GetMonitorInfoW(MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST), &info) &&
+                !wcscmp(info.szDevice, g_config.display)) return bar;
+        }
+    }
+    return FindWindowW(L"Shell_TrayWnd", nullptr);
+}
+
 void SyncWithTaskbar(HWND hWnd) {
     if (!hWnd || !IsWindow(hWnd)) return;
     if (g_syncing) return;
@@ -300,7 +312,7 @@ void SyncWithTaskbar(HWND hWnd) {
     struct SyncGuard { ~SyncGuard() { g_syncing = false; } } guard;
     SetPlacementTimer(hWnd, 100);
     bool layoutChanged = g_syncPending.exchange(false);
-    HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+    HWND taskbar = SelectedTaskbar();
     if (taskbar != g_hTaskbar) {
         {
             AcquireSRWLockExclusive(&g_layoutLock);
@@ -406,7 +418,7 @@ static void CALLBACK CreateWinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd,
     if (!hwnd || !IsWindow(hwnd)) return;
     wchar_t cls[64] = {};
     GetClassNameW(hwnd, cls, _countof(cls));
-    if (wcscmp(cls, L"Shell_TrayWnd") == 0) RequestTaskbarSync();
+    if (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd")) RequestTaskbarSync();
 }
 
 void InitTaskbarHooks(HWND hWnd) {
