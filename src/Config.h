@@ -10,6 +10,8 @@ enum TaskbarAlignment {
     ALIGN_CUSTOM = 3
 };
 
+enum RowMode { ROW_AUTO = 0, ROW_ONE = 1, ROW_TWO = 2 };
+
 enum ThemeMode {
     THEME_AUTO = 0,
     THEME_DARK = 1,
@@ -39,10 +41,11 @@ struct MonitorConfig {
 
     // Layout & Positioning
     int alignment;        // TaskbarAlignment
-    int offsetX;          // X offset in pixels
-    int offsetY;          // Y offset in pixels
-    int itemSpacing;      // Spacing between columns
-    bool showDividers;    // Show vertical line between columns
+    int rowMode;          // RowMode
+    int offsetX;          // Along the taskbar, in pixels
+    int offsetY;          // Across the taskbar, in pixels
+    int itemSpacing;      // Spacing between groups
+    bool showDividers;
 
     // Typography
     wchar_t fontFamily[64];
@@ -94,7 +97,6 @@ void SetDefaults();
 void LoadConfig();
 void SaveTemperatureChoice(bool useSensors, HWND owner);
 bool SaveConfig(HWND owner = NULL);
-int CalculateTotalWidth(HDC hdc = NULL);
 
 bool IsAutostartEnabled();
 AutostartInfo QueryAutostartStatus();

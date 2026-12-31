@@ -73,12 +73,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "TaskbarMonitor Open Source Project"
             VALUE "FileDescription",  "TaskbarMonitor"
-            VALUE "FileVersion",      "1.2.11.0"
+            VALUE "FileVersion",      "1.2.12.0"
             VALUE "InternalName",     "TaskbarMonitor"
             VALUE "LegalCopyright",   "Copyright (C) 2026 TaskbarMonitor Project"
             VALUE "OriginalFilename", "TaskbarMonitor.exe"
             VALUE "ProductName",      "TaskbarMonitor"
-            VALUE "ProductVersion",   "1.2.11.0"
+            VALUE "ProductVersion",   "1.2.12.0"
         END
     END
     BLOCK "VarFileInfo"

@@ -157,6 +157,7 @@ void SetDefaults() {
     wcscpy_s(g_config.targetDrive, L"C:\\");
 
     g_config.alignment       = ALIGN_LEFT;
+    g_config.rowMode         = ROW_AUTO;
     g_config.offsetX         = 12;
     g_config.offsetY         = 0;
     g_config.itemSpacing     = 10;
@@ -222,6 +223,7 @@ void LoadConfig() {
         ReadBool(L"ShowUptime", g_config.showUptime);
 
         ReadDword(L"Alignment", g_config.alignment);
+        ReadDword(L"RowMode", g_config.rowMode);
         ReadDword(L"OffsetX", g_config.offsetX);
         ReadDword(L"OffsetY", g_config.offsetY);
         ReadDword(L"ItemSpacing", g_config.itemSpacing);
@@ -267,6 +269,7 @@ void LoadConfig() {
         RegCloseKey(hKey);
     }
     if (g_config.alignment < ALIGN_LEFT || g_config.alignment > ALIGN_CUSTOM) g_config.alignment = ALIGN_LEFT;
+    if (g_config.rowMode < ROW_AUTO || g_config.rowMode > ROW_TWO) g_config.rowMode = ROW_AUTO;
     if (g_config.netUnit < NET_UNIT_BYTES || g_config.netUnit > NET_UNIT_BITS) g_config.netUnit = NET_UNIT_BITS;
     if (g_config.themeMode < THEME_AUTO || g_config.themeMode > THEME_CUSTOM) g_config.themeMode = THEME_AUTO;
     if (g_config.settingsTheme < 0 || g_config.settingsTheme > 2) g_config.settingsTheme = 0;
@@ -312,6 +315,7 @@ bool SaveConfig(HWND owner) {
         WriteBool(L"ShowUptime", g_config.showUptime);
 
         WriteDword(L"Alignment", (DWORD)g_config.alignment);
+        WriteDword(L"RowMode", (DWORD)g_config.rowMode);
         WriteDword(L"OffsetX", (DWORD)g_config.offsetX);
         WriteDword(L"OffsetY", (DWORD)g_config.offsetY);
         WriteDword(L"ItemSpacing", (DWORD)g_config.itemSpacing);
@@ -354,49 +358,6 @@ bool SaveConfig(HWND owner) {
                        L"Windows error %ld: %ls", error, detail);
     MessageBoxW(owner, message, L"TaskbarMonitor Settings", MB_OK | MB_ICONWARNING);
     return false;
-}
-
-int CalculateTotalWidth(HDC) {
-    int colCount = 0;
-    int w = 22;
-
-    int fontScale = g_config.fontSize > 11 ? (g_config.fontSize - 11) * 6 : 0;
-
-    if (g_config.showNet) { 
-        w += (96 + fontScale); 
-        colCount++; 
-    }
-    if (g_config.showCPU || g_config.showGPU) { 
-        w += (68 + fontScale); 
-        colCount++; 
-    }
-    if (g_config.showCPUTemp || g_config.showGPUTemp) {
-        w += (68 + fontScale);
-        colCount++;
-    }
-    if (g_config.showRAM) { 
-        w += (74 + fontScale); 
-        colCount++; 
-    }
-    if (g_config.showDisk) { 
-        w += (76 + fontScale); 
-        colCount++; 
-    }
-
-    int sysCount = 0;
-    if (g_config.showBattery) sysCount++;
-    if (g_config.showUptime)  sysCount++;
-
-    int sysCols = (sysCount + 1) / 2;
-    for (int i = 0; i < sysCols; i++) {
-        w += (76 + fontScale);
-        colCount++;
-    }
-
-    if (colCount > 1) {
-        w += (colCount - 1) * g_config.itemSpacing;
-    }
-    return (w < 40) ? 40 : w;
 }
 
 bool IsAutostartEnabled() {

@@ -22,6 +22,7 @@ static const wchar_t* failedValue = nullptr;
 static int writes = 0, warnings = 0;
 static DWORD savedHardware = 0;
 static DWORD savedTemperatureMode = 2;
+static DWORD savedRows = 99;
 static LONG FakeCreateKey(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, REGSAM, LPSECURITY_ATTRIBUTES, PHKEY key, LPDWORD) {
     writes = 0;
     if (createError == ERROR_SUCCESS) *key = reinterpret_cast<HKEY>(1);
@@ -31,6 +32,7 @@ static LONG FakeSetValue(HKEY, LPCWSTR name, DWORD, DWORD type, const BYTE* data
     ++writes;
     if (type == REG_DWORD && wcscmp(name, L"UseLibreHardware") == 0) std::memcpy(&savedHardware, data, sizeof(savedHardware));
     if (type == REG_DWORD && wcscmp(name, L"TemperatureMode") == 0) std::memcpy(&savedTemperatureMode, data, sizeof(savedTemperatureMode));
+    if (type == REG_DWORD && wcscmp(name, L"RowMode") == 0) std::memcpy(&savedRows, data, sizeof(savedRows));
     return failedValue && wcscmp(name, failedValue) == 0 ? ERROR_ACCESS_DENIED : ERROR_SUCCESS;
 }
 static LONG FakeCloseKey(HKEY key) { return key == reinterpret_cast<HKEY>(1) ? ERROR_SUCCESS : RegCloseKey(key); }
@@ -100,6 +102,8 @@ HWND g_hWnd = NULL;
 static int elevationRequests = 0;
 static bool driverInstallRequested = false;
 static int trayMenus = 0;
+int g_availableLength = -1;
+TaskbarEdge g_taskbarEdge = TaskbarEdge::Bottom;
 void SyncWithTaskbar(HWND) {}
 static LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_INITMENUPOPUP) {
@@ -197,6 +201,12 @@ static void CheckFirstRunDialogs() {
 
     LoadConfig();
     assert(!g_config.temperatureChoiceMade && !g_config.useLibreHardware);
+    assert(SaveConfig() && savedRows == 0);
+    for (DWORD rows : {1u, 2u, 99u}) {
+        assert(RegSetKeyValueW(HKEY_CURRENT_USER, CONFIG_REGISTRY_KEY, L"RowMode", REG_DWORD, &rows, sizeof(rows)) == ERROR_SUCCESS);
+        LoadConfig();
+        assert(SaveConfig() && savedRows == (rows > 2 ? 0 : rows));
+    }
     assert(!AskForTemperatureChoice(NULL)); // Cancel defers; it isn't a saved No.
     LoadConfig();
     assert(!g_config.temperatureChoiceMade && temperatureQuestions == 1);
@@ -226,7 +236,7 @@ static void CheckTaskbarReadings(HINSTANCE instance) {
     HWND band = CreateWindowW(L"STATIC", L"", WS_POPUP, 0, 0, 512, 48, NULL, NULL, instance, NULL);
     assert(band);
     HDC screen = GetDC(band), dc = CreateCompatibleDC(screen);
-    HBITMAP bitmap = CreateCompatibleBitmap(screen, 512, 48);
+    HBITMAP bitmap = CreateCompatibleBitmap(screen, 512, 1200);
     HGDIOBJ old = SelectObject(dc, bitmap);
     g_config.showNet = g_config.showGPU = g_config.showDisk = g_config.showRAM = false;
     g_config.showCPUTemp = g_config.showGPUTemp = g_config.showBattery = g_config.showUptime = false;
@@ -248,6 +258,44 @@ static void CheckTaskbarReadings(HINSTANCE instance) {
         }
     }
     assert(top < bottom && abs(top + bottom - 47) <= 4);
+    // A short taskbar has room for one legible line. CPU and GPU should be side by side.
+    MoveWindow(band, 0, 0, 512, 24, FALSE);
+    RenderOverlay(band, dc);
+    int cpuWidth = g_curWidth;
+    g_config.showGPU = true;
+    RenderOverlay(band, dc);
+    assert(g_curWidth > cpuWidth * 3 / 2);
+    const int oneRowWidth = g_curWidth;
+    g_availableLength = cpuWidth;
+    RenderOverlay(band, dc);
+    assert(g_curWidth < oneRowWidth);
+    g_config.rowMode = ROW_ONE;
+    RenderOverlay(band, dc);
+    assert(g_curWidth == oneRowWidth);
+    g_availableLength = -1;
+    g_config.rowMode = ROW_TWO;
+    RenderOverlay(band, dc);
+    assert(g_curWidth < oneRowWidth);
+    const int liveWidth = g_curWidth;
+    MonitorConfig draft = g_config;
+    draft.showGPU = false;
+    draft.showUptime = true;
+    draft.colBackground = RGB(25, 20, 15);
+    const RECT preview = {0, 0, 512, 48};
+    auto paired = RenderPreview(band, dc, preview, draft);
+    assert(paired.rows == 2 && GetPixel(dc, 0, 0) == draft.colBackground);
+    draft.rowMode = ROW_ONE;
+    auto flat = RenderPreview(band, dc, preview, draft);
+    assert(flat.rows == 1 && flat.width > paired.width);
+    draft.showCPU = draft.showUptime = false;
+    assert(RenderPreview(band, dc, preview, draft).rows == 0);
+    assert(g_curWidth == liveWidth && g_theme.background == g_config.colBackground);
+    g_config.showCPU = g_config.showGPU = false;
+    RenderOverlay(band, dc);
+    assert(GetPixel(dc, 0, 0) == g_transparentKey); // No blank panel when all readings are off.
+    g_config.showCPU = true;
+    g_config.rowMode = ROW_AUTO;
+    MoveWindow(band, 0, 0, 512, 48, FALSE);
     g_config.transparentBg = true;
     g_config.showGPU = true;
     RenderOverlay(band, dc);
@@ -262,6 +310,128 @@ static void CheckTaskbarReadings(HINSTANCE instance) {
     RenderOverlay(band, dc);
     assert(g_curWidth == width);
     g_metrics = saved;
+    const MonitorConfig horizontal = g_config;
+    const int oldHeight = g_monitorHeight;
+    SetDefaults();
+    g_config.rowMode = ROW_ONE;
+    g_config.transparentBg = false;
+    g_config.themeMode = THEME_DARK;
+    UpdateThemeColors();
+    const int narrow = MulDiv(48, ui::WindowDpi(band), 96);
+    g_taskbarEdge = TaskbarEdge::Left;
+    g_curWidth = narrow;
+    MoveWindow(band, 0, 0, narrow, 1200, FALSE);
+    RenderOverlay(band, dc);
+    const int tall = g_monitorHeight;
+    assert(tall > narrow * 3 && tall < 1200 && g_curWidth == narrow);
+    const RECT sidePreview = {0, 0, narrow, tall};
+    auto side = RenderPreview(band, dc, sidePreview, g_config);
+    assert(side.width == narrow && side.height == tall && side.rows >= 12);
+    int separators = 0;
+    for (int y = 0; y < tall; ++y) {
+        assert(GetPixel(dc, 0, y) == g_theme.background);
+        assert(GetPixel(dc, narrow - 1, y) == g_theme.background);
+        if (GetPixel(dc, narrow / 4, y) == g_theme.divider &&
+            GetPixel(dc, 3 * narrow / 4, y) == g_theme.divider) ++separators;
+    }
+    assert(separators == 5);
+    // A slightly shorter gap should fit the same readings without covering a button.
+    g_availableLength = tall - 12;
+    RenderOverlay(band, dc);
+    assert(g_monitorHeight <= g_availableLength && g_config.fontSize == 11);
+    auto compact = RenderPreview(band, dc, sidePreview, g_config);
+    assert(compact.height == g_monitorHeight && compact.rows >= 12);
+    g_availableLength = -1;
+    g_taskbarEdge = TaskbarEdge::Right;
+    g_config.rowMode = ROW_TWO;
+    g_config.itemSpacing += 2;
+    RenderOverlay(band, dc);
+    assert(g_monitorHeight == tall + 10 && g_curWidth == narrow);
+    g_config.fontSize = 24;
+    auto large = RenderPreview(band, dc, sidePreview, g_config);
+    assert(large.width == narrow && large.height >= tall);
+    g_config.fontSize = 11;
+    g_curWidth = narrow * 3;
+    auto wide = RenderPreview(band, dc, sidePreview, g_config);
+    assert(wide.rows == 12 && wide.height < tall && wide.width == narrow * 3);
+    assert(g_monitorHeight == tall + 10); // Draft previews don't resize the live panel.
+
+    // Drawing the Settings title first can leave GDI's advance for the 37 px
+    // value font (11 pt at 250%) one pixel short of the final percent sign.
+    ui::Style settings;
+    settings.SetDpi(nullptr, 96, 28);
+    ui::Text(dc, preview, settings.title, g_theme.value, L"Metrics");
+    settings.ClearFonts();
+    g_config.showNet = g_config.showCPU = g_config.showGPU = g_config.showDisk = false;
+    g_config.showCPUTemp = g_config.showGPUTemp = g_config.showBattery = g_config.showUptime = false;
+    g_curWidth = 111; // Cap the value font at 37 px and align each line to the left.
+    g_config.offsetY = -g_curWidth;
+    g_config.fontSize = 28;
+    g_metrics.memUsage = 100;
+    g_metrics.memUsedGB = 137.4;
+    MoveWindow(band, 0, 0, g_curWidth, 720, FALSE);
+    RenderOverlay(band, dc);
+    const int edge = MulDiv(4, ui::WindowDpi(band), 96), line = (g_monitorHeight - 2 * edge) / 4;
+    // Compare the entire line to an unclipped reference at the original or a fitted size.
+    auto matches = [&](int row, const wchar_t* text, int height, COLORREF color) {
+        HFONT font = CreateFontW(height, 0, 0, 0, g_config.fontWeight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, g_config.fontFamily);
+        RECT r = {256, edge + row * line, 512, edge + (row + 1) * line};
+        ui::Fill(dc, r, g_theme.background);
+        ui::Text(dc, r, font, color, text);
+        DeleteObject(font);
+        for (int y = r.top; y < r.bottom; ++y)
+            for (int x = 0; x < r.right - r.left; ++x)
+                if (GetPixel(dc, x + r.left, y) != (x < g_curWidth ? GetPixel(dc, x, y) : g_theme.background)) return false;
+        return true;
+    };
+    auto fittedHeight = [&](int row, const wchar_t* text, COLORREF color) {
+        int height = 37;
+        while (height > 0 && !matches(row, text, height, color)) --height;
+        assert(height > 0);
+        return height;
+    };
+    assert(matches(1, L"100%", 37, g_theme.value));
+    assert(fittedHeight(3, L"137.4 GB", g_theme.value) < 37);
+
+    // An oversized band keeps its full viewport and clips the leading content.
+    g_metrics.memUsage = 46;
+    g_metrics.memUsedGB = 7.4;
+    const int reduced = g_monitorHeight - line;
+    assert(MoveWindow(band, 0, 0, g_curWidth, reduced, FALSE));
+    RenderOverlay(band, dc);
+    RECT reference = {256, 0, 256 + g_curWidth, reduced + line};
+    assert(RenderPreview(band, dc, reference, g_config).height == reduced + line);
+    for (int y = 0; y < reduced; ++y) {
+        for (int x = 0; x < g_curWidth; ++x) {
+            assert(GetPixel(dc, x, y) == GetPixel(dc, reference.left + x, y));
+        }
+    }
+    assert(ScrollOverlay(120));
+    assert(!ScrollOverlay(1));
+    RenderOverlay(band, dc);
+    assert(GetPixel(dc, 0, 0) != g_theme.background); // Right-side taskbar: thumb sits on the inner edge.
+    assert(MoveWindow(band, 0, 0, g_curWidth, reduced + line, FALSE));
+    RenderOverlay(band, dc);
+    assert(!ScrollOverlayActive() && !ScrollOverlay(1));
+
+    // The preview has fixed rates and uptime, so this also checks the trailing units.
+    g_config.showRAM = false;
+    g_config.showNet = g_config.showDisk = g_config.showUptime = true;
+    g_config.itemSpacing = 0;
+    RECT stacked = {0, 0, g_curWidth, 2 * edge + 10 * line};
+    assert(RenderPreview(band, dc, stacked, g_config).rows == 10);
+    assert(fittedHeight(3, L"46.7 Mbps", g_theme.download) < 37);
+    fittedHeight(7, L"186 GB", g_theme.value);
+    fittedHeight(9, L"2h 35m", g_theme.value);
+    g_metrics = saved;
+    g_taskbarEdge = TaskbarEdge::Top;
+    g_monitorHeight = oldHeight;
+    g_config = horizontal;
+    auto topPreview = RenderPreview(band, dc, preview, g_config);
+    assert(topPreview.height == oldHeight && topPreview.rows <= 2);
+    g_taskbarEdge = TaskbarEdge::Bottom;
+    g_curWidth = width;
     g_config.transparentBg = false;
     g_config.colBackground = g_config.colLabel = RGB(1,1,1);
     g_config.autoContrast = true;
@@ -288,6 +458,87 @@ static RECT ChildRect(HWND window, int id) {
     return rectangle;
 }
 
+static void CheckLayoutSettings(HINSTANCE instance, HWND host) {
+    MonitorConfig saved = g_config;
+    DWORD drives = GetLogicalDrives();
+    for (int i = 25; i >= 0; --i) {
+        if (!(drives & (1u << i))) { g_config.targetDrive[0] = L'A' + i; break; }
+    }
+    const std::wstring drive = g_config.targetDrive;
+    OpenSettingsWindow(instance, host);
+    HWND window = g_hSettingsWnd;
+    auto button = [&](const wchar_t* title) {
+        HWND control = FindWindowExW(window, NULL, L"BUTTON", title);
+        assert(control && IsWindowVisible(control) && (GetWindowLongPtrW(control, GWL_STYLE) & WS_TABSTOP));
+        SendMessageW(control, BM_CLICK, 0, 0);
+    };
+    const int before = writes;
+    wchar_t status[96] = {};
+    g_availableLength = 0;
+    button(L"Essentials");
+    UpdateWindow(window);
+    GetDlgItemTextW(window, 1115, status, _countof(status));
+    assert(wcsstr(status, L"0 px free"));
+    assert(IsDlgButtonChecked(window, IDC_CHK_NET) && IsDlgButtonChecked(window, IDC_CHK_CPU) && IsDlgButtonChecked(window, IDC_CHK_RAM));
+    assert(!IsDlgButtonChecked(window, IDC_CHK_GPU) && !IsWindowEnabled(GetDlgItem(window, IDC_COMBO_DRIVE)));
+    g_availableLength = -1;
+    button(L"Performance");
+    UpdateWindow(window);
+    GetDlgItemTextW(window, 1115, status, _countof(status));
+    assert(wcsstr(status, L"px wide") && !wcsstr(status, L"free"));
+    assert(IsDlgButtonChecked(window, IDC_CHK_GPU) && IsDlgButtonChecked(window, IDC_CHK_GPUTEMP));
+    assert(!IsWindowEnabled(GetDlgItem(window, IDC_COMBO_NETUNIT)));
+    button(L"All readings");
+    assert(IsWindowEnabled(GetDlgItem(window, IDC_COMBO_DRIVE)) && IsWindowEnabled(GetDlgItem(window, IDC_COMBO_NETUNIT)));
+    SendDlgItemMessageW(window, IDC_CHK_DISK, BM_CLICK, 0, 0);
+    assert(!IsWindowEnabled(GetDlgItem(window, IDC_COMBO_DRIVE)));
+    UpdateWindow(window);
+    assert(writes == before && g_config.showDisk && !g_config.showCPUTemp);
+    button(L"Cancel");
+    assert(!g_hSettingsWnd && g_config.showDisk && !g_config.showCPUTemp);
+
+    OpenSettingsWindow(instance, host);
+    window = g_hSettingsWnd;
+    button(L"Essentials");
+    SendDlgItemMessageW(window, IDC_CHK_GPU, BM_CLICK, 0, 0);
+    Click(FindWindowExW(window, NULL, L"BUTTON", L"Position"));
+    HWND rows = GetDlgItem(window, IDC_COMBO_ROWS);
+    assert(IsWindowVisible(rows) && SendMessageW(rows, CB_GETCOUNT, 0, 0) == 3);
+    assert(SendMessageW(rows, CB_SETCURSEL, 1, 0) == 1);
+    SetDlgItemTextW(window, IDC_EDIT_OFFSETX, L"-12");
+    const int oldWidth = g_curWidth;
+    g_taskbarEdge = TaskbarEdge::Left;
+    g_curWidth = 60;
+    g_availableLength = 74;
+    SendMessageW(window, WM_TASKBAR_SYNC, 0, 0);
+    UpdateWindow(window);
+    assert(!IsWindowEnabled(rows) && SendMessageW(rows, CB_GETCURSEL, 0, 0) == ROW_ONE);
+    GetDlgItemTextW(window, IDC_COMBO_ALIGN, status, _countof(status));
+    assert(!wcscmp(status, L"Top"));
+    GetDlgItemTextW(window, 1104, status, _countof(status));
+    assert(!wcscmp(status, L"Vertical offset (px)"));
+    GetDlgItemTextW(window, 1115, status, _countof(status));
+    assert(wcsstr(status, L"px tall") && wcsstr(status, L"74 px free"));
+    assert(SendDlgItemMessageW(window, IDC_COMBO_ALIGN, CB_SETCURSEL, ALIGN_RIGHT, 0) == ALIGN_RIGHT);
+    button(L"Apply");
+    assert(savedRows == 1 && g_config.offsetX == -12 && g_config.showGPU && !g_config.showDisk);
+    assert(drive == g_config.targetDrive && g_config.useLibreHardware == saved.useLibreHardware);
+    g_taskbarEdge = TaskbarEdge::Top;
+    g_curWidth = oldWidth;
+    g_availableLength = -1;
+    SendMessageW(window, WM_TASKBAR_SYNC, 0, 0);
+    UpdateWindow(window);
+    assert(IsWindowEnabled(rows) && SendMessageW(rows, CB_GETCURSEL, 0, 0) == ROW_ONE);
+    GetDlgItemTextW(window, IDC_COMBO_ALIGN, status, _countof(status));
+    assert(!wcscmp(status, L"Next to system tray"));
+    GetDlgItemTextW(window, 1115, status, _countof(status));
+    assert(wcsstr(status, L"Top taskbar") && wcsstr(status, L"1 row") && wcsstr(status, L"px wide"));
+    g_taskbarEdge = TaskbarEdge::Bottom;
+    CloseSettingsWindow();
+    g_config = saved;
+    UpdateThemeColors();
+}
+
 static void CheckSettingsPages(HWND window, UINT dpi) {
     RECT client;
     GetClientRect(window, &client);
@@ -306,6 +557,9 @@ static void CheckSettingsPages(HWND window, UINT dpi) {
             for (HWND next = GetWindow(child, GW_HWNDNEXT); next; next = GetWindow(next, GW_HWNDNEXT)) {
                 if (!IsWindowVisible(next)) continue;
                 RECT other = ChildRect(window, GetDlgCtrlID(next)), overlap;
+                if (IntersectRect(&overlap, &bounds, &other))
+                    std::fprintf(stderr, "%ls at %u DPI: controls %d and %d overlap by %ld x %ld\n", title, dpi,
+                                 GetDlgCtrlID(child), GetDlgCtrlID(next), overlap.right - overlap.left, overlap.bottom - overlap.top);
                 assert(!IntersectRect(&overlap, &bounds, &other));
             }
         }
@@ -455,9 +709,11 @@ int main(int argc, char** argv) {
     assert(RegisterClassW(&wc));
     HWND host = CreateWindowW(wc.lpszClassName, L"", 0, 0, 0, 1, 1, NULL, NULL, wc.hInstance, NULL);
     assert(host);
-    assert(ui::ShowTrayMenu(host, {40, 300}, THEME_DARK, false) == ID_TRAY_SETTINGS);
-    assert(ui::ShowTrayMenu(host, {40, 300}, THEME_LIGHT, true) == ID_TRAY_TASKMGR);
-    assert(ui::ShowTrayMenu(host, {40, 300}, THEME_AUTO, false) == 0 && trayMenus == 3);
+    assert(ui::ShowTrayMenu(host, {26, 300, 54, 330}, TaskbarEdge::Bottom, THEME_DARK, false) == ID_TRAY_SETTINGS);
+    assert(ui::ShowTrayMenu(host, {26, 0, 54, 30}, TaskbarEdge::Top, THEME_LIGHT, true) == ID_TRAY_TASKMGR);
+    assert(ui::ShowTrayMenu(host, {0, 280, 30, 320}, TaskbarEdge::Left, THEME_AUTO, false) == 0);
+    assert(ui::ShowTrayMenu(host, {600, 280, 630, 320}, TaskbarEdge::Right, THEME_AUTO, false) == 0 && trayMenus == 4);
+    CheckLayoutSettings(wc.hInstance, host);
     assert(InitMetrics(host) && InitMetrics(host));
     OpenSettingsWindow(wc.hInstance, host);
     assert(g_hSettingsWnd);
@@ -506,6 +762,14 @@ int main(int argc, char** argv) {
         int frameWidth = suggested.right - suggested.left - client.right;
         int frameHeight = suggested.bottom - suggested.top - client.bottom;
         suggested.right = suggested.left + MulDiv(760, dpi, 96) + frameWidth;
+        suggested.bottom = suggested.top + MulDiv(424, dpi, 96) + frameHeight;
+        SendMessageW(g_hSettingsWnd, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+        CheckSettingsPages(g_hSettingsWnd, dpi);
+        g_taskbarEdge = TaskbarEdge::Right;
+        SendMessageW(g_hSettingsWnd, WM_TASKBAR_SYNC, 0, 0);
+        CheckSettingsPages(g_hSettingsWnd, dpi);
+        g_taskbarEdge = TaskbarEdge::Bottom;
+        SendMessageW(g_hSettingsWnd, WM_TASKBAR_SYNC, 0, 0);
         suggested.bottom = suggested.top + MulDiv(560, dpi, 96) + frameHeight;
         SendMessageW(g_hSettingsWnd, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
         CheckSettingsPages(g_hSettingsWnd, dpi);

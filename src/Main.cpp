@@ -18,6 +18,7 @@ static HWND g_hHostWnd = NULL;
 static bool g_initialized = false;
 static bool g_deferredTemperatureChoice = false;
 static SensorAccessRequest g_sensorAccessRequest = SensorAccessRequest::None;
+static WheelDeltaAccumulator g_wheelDelta;
 UINT g_uTaskbarCreatedMsg = 0;
 NOTIFYICONDATAW g_nid = { sizeof(NOTIFYICONDATAW) };
 
@@ -39,6 +40,15 @@ static void OpenUserSettings(HWND owner) {
         if (choseSensors) return;
     }
     OpenSettingsWindow((HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE), owner);
+}
+
+static bool ApplyWheelInput(HWND hWnd, int wheelValue) {
+    const bool wasActive = ScrollOverlayActive();
+    int delta = g_wheelDelta.Consume(wheelValue, IsSideTaskbar(g_taskbarEdge));
+    if (!delta || !ScrollOverlay(delta)) return false;
+    if (!wasActive) SetTimer(hWnd, TIMER_SCROLL, 16, NULL);
+    InvalidateRect(hWnd, NULL, FALSE);
+    return true;
 }
 
 static void RecoverMonitorWindow() {
@@ -143,7 +153,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g_config.clickThrough) exStyle |= WS_EX_TRANSPARENT;
         else exStyle &= ~WS_EX_TRANSPARENT;
         SetWindowLongPtrW(hWnd, GWL_EXSTYLE, exStyle);
-        g_curWidth = CalculateTotalWidth();
         UpdateThemeColors();
         if (!g_initialized) {
             if (!InitMetrics(g_hHostWnd)) {
@@ -157,8 +166,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_NCHITTEST:
-        // A child of the taskbar still swallows clicks over its own area.
-        // Returning HTTRANSPARENT lets them reach the taskbar underneath.
         if (g_config.clickThrough) return HTTRANSPARENT;
         return DefWindowProcW(hWnd, msg, wParam, lParam);
 
@@ -169,16 +176,30 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         break;
 
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL: {
+        if (!(LOWORD(wParam) & MK_CONTROL))
+            ApplyWheelInput(hWnd, GET_WHEEL_DELTA_WPARAM(wParam));
+        return 0;
+    }
+
+    case WM_POINTERWHEEL:
+    case WM_POINTERHWHEEL:
+        if (!(LOWORD(wParam) & MK_CONTROL))
+            ApplyWheelInput(hWnd, GET_WHEEL_DELTA_WPARAM(wParam));
+        return 0;
+
     case WM_TRAYICON: {
         UINT event = LOWORD(lParam);
         if (event == WM_CONTEXTMENU || (!g_nid.uVersion && event == WM_RBUTTONUP)) {
             NOTIFYICONIDENTIFIER icon = {sizeof(icon), g_hHostWnd, g_nid.uID};
             RECT bounds;
-            POINT pt;
-            if (SUCCEEDED(Shell_NotifyIconGetRect(&icon, &bounds)))
-                pt = {(bounds.left + bounds.right) / 2, bounds.top};
-            else GetCursorPos(&pt);
-            UINT cmd = ui::ShowTrayMenu(g_hHostWnd, pt, g_config.settingsTheme, g_config.clickThrough);
+            if (FAILED(Shell_NotifyIconGetRect(&icon, &bounds))) {
+                POINT pt = {};
+                GetCursorPos(&pt);
+                bounds = {pt.x, pt.y, pt.x, pt.y};
+            }
+            UINT cmd = ui::ShowTrayMenu(g_hHostWnd, bounds, g_taskbarEdge, g_config.settingsTheme, g_config.clickThrough);
             if (cmd == ID_TRAY_SETTINGS) {
                 OpenUserSettings(hWnd);
             } else if (cmd == ID_TRAY_TASKMGR) {
@@ -190,10 +211,10 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (cmd == ID_TRAY_CLICKTHROUGH) {
                 g_config.clickThrough = !g_config.clickThrough;
                 if (SaveConfig(hWnd)) {
-                    LONG_PTR exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE);
+                    LONG_PTR exStyle = GetWindowLongPtrW(hWnd, GWL_EXSTYLE);
                     if (g_config.clickThrough) exStyle |= WS_EX_TRANSPARENT;
                     else exStyle &= ~WS_EX_TRANSPARENT;
-                    SetWindowLongPtr(hWnd, GWL_EXSTYLE, exStyle);
+                    SetWindowLongPtrW(hWnd, GWL_EXSTYLE, exStyle);
                 } else g_config.clickThrough = !g_config.clickThrough;
             } else if (cmd == ID_TRAY_EXIT) {
                 DestroyWindow(g_hHostWnd);
@@ -224,13 +245,40 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             UpdateAllMetrics();
         } else if (wParam == TIMER_PLACEMENT) {
             TickTaskbarPlacement(hWnd);
+        } else if (wParam == TIMER_SCROLL) {
+            if (AdvanceScrollOverlay()) InvalidateRect(hWnd, NULL, FALSE);
+            if (!ScrollOverlayActive()) KillTimer(hWnd, TIMER_SCROLL);
         }
         break;
 
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hWnd, &ps);
-        RenderOverlay(hWnd, hdc);
+        BeginPaint(hWnd, &ps);
+        RECT client = {};
+        GetClientRect(hWnd, &client);
+        SIZE size = {client.right, client.bottom};
+        HDC dc = CreateCompatibleDC(NULL);
+        BITMAPINFO info = {};
+        info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
+        void* pixels = NULL;
+        HBITMAP bitmap = dc && size.cx > 0 && size.cy > 0
+            ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, NULL, 0) : NULL;
+        if (bitmap) {
+            HGDIOBJ previous = SelectObject(dc, bitmap);
+            const bool hasReadings = RenderOverlay(hWnd, dc);
+            GdiFlush();
+            DWORD* pixel = static_cast<DWORD*>(pixels);
+            const size_t count = static_cast<size_t>(size.cx) * size.cy;
+            for (size_t i = 0; i < count; ++i)
+                pixel[i] = (pixel[i] & 0x00ffffff) == g_transparentKey
+                    ? (hasReadings ? 0x01000000 : 0) : pixel[i] | 0xff000000;
+            BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            POINT origin = {};
+            UpdateLayeredWindow(hWnd, NULL, NULL, &size, dc, &origin, 0, &blend, ULW_ALPHA);
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+        }
+        if (dc) DeleteDC(dc);
         EndPaint(hWnd, &ps);
         return 0;
     }
@@ -238,6 +286,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         KillTimer(hWnd, TIMER_METRICS);
         KillTimer(hWnd, TIMER_PLACEMENT);
+        KillTimer(hWnd, TIMER_SCROLL);
         CloseSettingsWindow();
         CleanupTaskbarHooks();
         if (g_hWnd == hWnd) g_hWnd = NULL;
@@ -260,17 +309,11 @@ static void CreateMonitorWindow(HINSTANCE hInstance) {
         0, 0, g_curWidth, g_monitorHeight, NULL, NULL, hInstance, NULL);
     if (!g_hWnd) return;
     g_hTaskbar = FindWindowW(L"Shell_TrayWnd", NULL);
-    SetLayeredWindowAttributes(g_hWnd, g_transparentKey, 0, LWA_COLORKEY);
     BOOL excludeFromPeek = TRUE;
     DwmSetWindowAttribute(g_hWnd, DWMWA_EXCLUDED_FROM_PEEK,
                           &excludeFromPeek, sizeof(excludeFromPeek));
     InitTaskbarHooks(g_hWnd);
     UpdateAllMetrics();
-    HDC initialDC = GetDC(g_hWnd);
-    if (initialDC) {
-        RenderOverlay(g_hWnd, initialDC);
-        ReleaseDC(g_hWnd, initialDC);
-    }
     SyncWithTaskbar(g_hWnd);
 }
 
@@ -330,6 +373,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
     g_hTaskbar = FindWindowW(L"Shell_TrayWnd", NULL);
 
     WNDCLASSEXW wc = { sizeof(WNDCLASSEXW) };
+    wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInstance;
     wc.lpszClassName = L"TaskbarMonitor";

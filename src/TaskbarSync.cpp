@@ -1,19 +1,20 @@
 #include "TaskbarSync.h"
 #include "Config.h"
-#include "TaskbarPlacement.h"
-#include "Theme.h"
+#include "SettingsWindow.h"
 #include <uiautomation.h>
 #include <atomic>
 #include <vector>
 
 HWND g_hTaskbar = NULL;
+TaskbarEdge g_taskbarEdge = TaskbarEdge::Bottom;
+int g_availableLength = -1;
 static std::atomic<HWND> g_hMainWnd{nullptr};
 static HWINEVENTHOOK g_hHookLoc = NULL;
 static HWINEVENTHOOK g_hHookShow = NULL;
 static HWINEVENTHOOK g_hHookHide = NULL;
 static HWINEVENTHOOK g_hHookCreate = NULL;
 static DWORD g_hookPid = 0;
-static HWND g_hookTaskbar = NULL;
+static std::atomic<HWND> g_hookTaskbar{nullptr};
 static std::atomic<bool> g_syncPending{false};
 static UINT g_placementTimerMs = 0;
 static bool g_syncing = false;
@@ -38,7 +39,7 @@ static std::atomic<bool> g_scanStop{false};
 // Worker-thread-only UI Automation state.
 static IUIAutomation* g_uia = NULL;
 static IUIAutomationElement* g_uiaRoot = NULL;
-static HWND g_uiaTaskbar = NULL;
+static HWND g_uiaHost = NULL;
 
 static void RequestTaskbarSync() {
     // Explorer emits events during UIA queries and sibling reordering. Posting
@@ -62,9 +63,22 @@ static PlacementRect Bounds(const RECT& r) {
     return {r.left, r.top, r.right, r.bottom};
 }
 
-static bool IntersectsBand(const RECT& r, int y, int height) {
-    return r.right > r.left && r.bottom > r.top &&
-           r.bottom > y && r.top < y + height;
+static bool TaskbarGeometry(HWND taskbar, TaskbarLayoutSnapshot& layout, bool* open = nullptr) {
+    RECT window, client;
+    MONITORINFO monitor = {sizeof(monitor)};
+    if (!GetWindowRect(taskbar, &window) || !GetClientRect(taskbar, &client) ||
+        !GetMonitorInfoW(MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+    layout.width = client.right;
+    layout.height = client.bottom;
+    layout.edge = DetectTaskbarEdge(Bounds(window), Bounds(monitor.rcMonitor));
+    if (open) *open = IsTaskbarFullyOpen(Bounds(window), Bounds(monitor.rcMonitor), layout.edge);
+    return layout.width > 0 && layout.height > 0 &&
+           IsSideTaskbar(layout.edge) == (layout.height > layout.width);
+}
+
+static std::optional<OccupiedSpan> ClientSpan(HWND taskbar, RECT rect, const TaskbarLayoutSnapshot& layout) {
+    MapWindowPoints(NULL, taskbar, reinterpret_cast<POINT*>(&rect), 2);
+    return TaskbarSpan(Bounds(rect), layout.width, layout.height);
 }
 
 // --- Worker thread -----------------------------------------------------------
@@ -72,25 +86,17 @@ static bool IntersectsBand(const RECT& r, int y, int height) {
 
 static void ReleaseUiaTaskbar() {
     if (g_uiaRoot) { g_uiaRoot->Release(); g_uiaRoot = NULL; }
-    g_uiaTaskbar = NULL;
+    g_uiaHost = NULL;
 }
 
-static void BindUiaTaskbar(HWND taskbar) {
-    if (g_uiaTaskbar == taskbar && g_uiaRoot) return;
-    ReleaseUiaTaskbar();
-    if (!g_uia || !taskbar) return;
-    HWND bridge = FindWindowExW(taskbar, NULL,
-        L"Windows.UI.Composition.DesktopWindowContentBridge", NULL);
-    if (bridge) {
-        g_uia->ElementFromHandle(bridge, &g_uiaRoot);
-        g_uiaTaskbar = taskbar;
+// XAML and classic task lists both expose individual buttons through UI Automation.
+static bool AddAutomationButtons(HWND taskbar, HWND host, TaskbarLayoutSnapshot& layout) {
+    if (!g_uia || !host) return false;
+    if (g_uiaHost != host || !g_uiaRoot) {
+        ReleaseUiaTaskbar();
+        if (FAILED(g_uia->ElementFromHandle(host, &g_uiaRoot)) || !g_uiaRoot) return false;
+        g_uiaHost = host;
     }
-}
-
-// UI Automation exposes XAML Search and app buttons that have no useful HWND bounds.
-static bool AddAutomationButtons(HWND taskbar, int y, int height, int& trayLeft,
-                                 std::vector<OccupiedSpan>& spans) {
-    if (!g_uia || !g_uiaRoot) return false;
     VARIANT value = {};
     value.vt = VT_I4;
     value.lVal = UIA_ButtonControlTypeId;
@@ -121,35 +127,26 @@ static bool AddAutomationButtons(HWND taskbar, int y, int height, int& trayLeft,
             hr = E_FAIL;
             break;
         }
-        if (offscreen || !IntersectsBand(rect, y, height)) {
-            if (className) SysFreeString(className);
-            continue;
+        if (!offscreen) {
+            if (auto span = ClientSpan(taskbar, rect, layout)) {
+                if (className && wcsncmp(className, L"SystemTray.", 11) == 0)
+                    layout.trayStart = std::min(layout.trayStart, span->start);
+                layout.spans.push_back(*span);
+                ++visibleCount;
+            }
         }
-        if (className && wcsncmp(className, L"SystemTray.", 11) == 0)
-            trayLeft = std::min(trayLeft, static_cast<int>(rect.left));
         if (className) SysFreeString(className);
-        ++visibleCount;
-        MapWindowPoints(NULL, taskbar, reinterpret_cast<POINT*>(&rect), 2);
-        spans.push_back({rect.left, rect.right});
     }
     buttons->Release();
     return SUCCEEDED(hr) && visibleCount > 0;
 }
 
-static bool MeasureTaskbar(HWND taskbar, int& trayLeft,
-                            std::vector<OccupiedSpan>& spans) {
-    RECT client = {};
-    GetClientRect(taskbar, &client);
-    POINT origin = {0, 0};
-    ClientToScreen(taskbar, &origin);
-    int screenY = origin.y;
-    int height = client.bottom - client.top;
-    trayLeft = origin.x + client.right;
-    bool hasTray = false;
-    bool hasButtons = false;
-    bool hasComposition = false;
-    bool unknownFullWidth = false;
-    int buttonsLeft = client.right;
+static bool MeasureTaskbar(HWND taskbar, TaskbarLayoutSnapshot& layout) {
+    if (!TaskbarGeometry(taskbar, layout)) return false;
+    const int length = std::max(layout.width, layout.height);
+    layout.trayStart = length;
+    HWND bridge = NULL, taskList = NULL;
+    std::vector<OccupiedSpan> hosts;
     std::vector<HWND> children;
     EnumChildWindows(taskbar, [](HWND child, LPARAM data) -> BOOL {
         reinterpret_cast<std::vector<HWND>*>(data)->push_back(child);
@@ -170,49 +167,33 @@ static bool MeasureTaskbar(HWND taskbar, int& trayLeft,
         if (child == mainWnd || IsChild(mainWnd, child) ||
             !IsWindowVisible(child)) continue;
         RECT rect = {};
-        if (!GetWindowRect(child, &rect) || !IntersectsBand(rect, screenY, height)) continue;
+        if (!GetWindowRect(child, &rect)) continue;
+        auto span = ClientSpan(taskbar, rect, layout);
+        if (!span) continue;
         wchar_t cls[96] = {};
         GetClassNameW(child, cls, _countof(cls));
-        if (IsTaskbarBackgroundClass(cls)) {
-            hasComposition = true;
+        if (wcscmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0) bridge = child;
+        if (IsTaskbarBackgroundClass(cls)) continue;
+        if (wcscmp(cls, L"MSTaskListWClass") == 0) taskList = child;
+        if (child == taskList || wcscmp(cls, L"ReBarWindow32") == 0 || wcscmp(cls, L"MSTaskSwWClass") == 0) {
+            hosts.push_back(*span);
             continue;
         }
-        MapWindowPoints(NULL, taskbar, reinterpret_cast<POINT*>(&rect), 2);
-        if (rect.right <= 0 || rect.left >= client.right) continue;
-        if (wcscmp(cls, L"TrayNotifyWnd") == 0) {
-            hasTray = true;
-            trayLeft = origin.x + rect.left;
-        }
-        if (wcscmp(cls, L"ReBarWindow32") == 0 ||
-            wcscmp(cls, L"MSTaskSwWClass") == 0) {
-            hasButtons = true;
-            buttonsLeft = std::min(buttonsLeft, static_cast<int>(rect.left));
-        }
-        if (rect.right - rect.left >= client.right - 8 &&
-            wcscmp(cls, L"TrayNotifyWnd") != 0 &&
-            wcscmp(cls, L"ReBarWindow32") != 0) unknownFullWidth = true;
-        spans.push_back({rect.left, rect.right});
+        if (wcscmp(cls, L"TrayNotifyWnd") == 0) layout.trayStart = span->start;
+        else if (span->end - span->start >= length - 8) return false;
+        layout.spans.push_back(*span);
     }
-    if (unknownFullWidth) return false;
-    if (hasComposition) BindUiaTaskbar(taskbar);
-    bool automationReady = hasComposition &&
-                           AddAutomationButtons(taskbar, screenY, height, trayLeft, spans);
-    if (hasComposition && !automationReady) ReleaseUiaTaskbar();
-    if (automationReady) {
-        trayLeft -= origin.x;
-        return true;
-    }
-    trayLeft -= origin.x;
-    if (!hasComposition && hasButtons && hasTray) {
-        int safeLeft = std::max(0, buttonsLeft - height - 8);
-        spans.push_back({safeLeft, trayLeft});
-        return true;
-    }
-    return false;
+    bool measured = AddAutomationButtons(taskbar, bridge ? bridge : taskList, layout);
+    if (!measured) ReleaseUiaTaskbar();
+    // The classic ReBar extends through empty space up to the tray. Prefer the
+    // actual buttons when available; keep the native bounds as a fallback.
+    if (!bridge && measured) return true;
+    layout.spans.insert(layout.spans.end(), hosts.begin(), hosts.end());
+    return bridge ? measured : !hosts.empty() && layout.trayStart < length;
 }
 
 static DWORD WINAPI ScanThread(LPVOID) {
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CoCreateInstance(CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER,
                      IID_IUIAutomation, reinterpret_cast<void**>(&g_uia));
     ULONGLONG lastScan = 0;
@@ -225,18 +206,12 @@ static DWORD WINAPI ScanThread(LPVOID) {
         // Explorer's own events fire during a query, so coalesce bursts.
         if (lastScan && now - lastScan < 250) continue;
         lastScan = now;
-        HWND taskbar = FindWindowW(L"Shell_TrayWnd", NULL);
+        HWND taskbar = g_hookTaskbar.load();
         if (!taskbar || !IsWindow(taskbar)) continue;
-        std::vector<OccupiedSpan> spans;
-        int trayLeft = 0;
-        if (!MeasureTaskbar(taskbar, trayLeft, spans)) continue;
-        RECT client = {};
-        GetClientRect(taskbar, &client);
-        TaskbarLayoutSnapshot snapshot;
-        snapshot.spans = std::move(spans);
-        snapshot.width = client.right - client.left;
-        snapshot.height = client.bottom - client.top;
-        snapshot.trayLeft = trayLeft;
+        TaskbarLayoutSnapshot snapshot, current;
+        if (!MeasureTaskbar(taskbar, snapshot) || !TaskbarGeometry(taskbar, current) ||
+            current.width != snapshot.width || current.height != snapshot.height ||
+            current.edge != snapshot.edge || taskbar != g_hookTaskbar.load()) continue;
         snapshot.measuredAt = GetTickCount64();
         snapshot.valid = true;
         {
@@ -265,12 +240,11 @@ static void StartScanThread() {
 
 // --- UI thread ---------------------------------------------------------------
 
-static int PreferredTaskbarX(int width, int trayLeft) {
-    if (g_config.alignment == ALIGN_LEFT || g_config.alignment == ALIGN_CUSTOM)
-        return g_config.offsetX;
-    if (g_config.alignment == ALIGN_RIGHT)
-        return trayLeft - g_curWidth - g_config.offsetX;
-    return (width - g_curWidth) / 2 + g_config.offsetX;
+static int PreferredPosition(int length, int required, int trayStart) {
+    int offset = std::clamp(g_config.offsetX, -length, length);
+    if (g_config.alignment == ALIGN_RIGHT) return trayStart - required - offset;
+    if (g_config.alignment == ALIGN_CENTER) return (length - required) / 2 + offset;
+    return offset;
 }
 
 // The monitor is a child of the taskbar, which belongs to another process.
@@ -298,26 +272,24 @@ static bool EnsureTaskbarChild(HWND hWnd, HWND taskbar) {
     return true;
 }
 
-static void PlaceWindow(HWND hWnd, int x, int y, bool attached) {
-    POINT screen = {x, y};
-    ClientToScreen(g_hTaskbar, &screen);
+static void PlaceWindow(HWND hWnd, int x, int y, int width, int height, bool attached) {
+    RECT screen = {x, y, x + width, y + height};
+    MapWindowPoints(g_hTaskbar, NULL, reinterpret_cast<POINT*>(&screen), 2);
     RECT current = {};
     GetWindowRect(hWnd, &current);
     // A child of the taskbar rides along with it. A window that the shell
     // would not take as a child is drawn over the taskbar band instead, on
     // top of it.
-    int px = attached ? x : screen.x;
-    int py = attached ? y : screen.y;
+    int px = attached ? x : screen.left;
+    int py = attached ? y : screen.top;
     HWND after = attached ? HWND_TOP : HWND_TOPMOST;
-    if (IsWindowVisible(hWnd) && current.left == px && current.top == py &&
-        current.right - current.left == g_curWidth &&
-        current.bottom - current.top == g_monitorHeight) {
+    if (IsWindowVisible(hWnd) && EqualRect(&current, &screen)) {
         if (GetWindow(hWnd, GW_HWNDPREV))
             SetWindowPos(hWnd, after, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return;
     }
-    SetWindowPos(hWnd, after, px, py, g_curWidth, g_monitorHeight,
+    SetWindowPos(hWnd, after, px, py, width, height,
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
@@ -355,42 +327,26 @@ void SyncWithTaskbar(HWND hWnd) {
     }
     // Initialize the layered surface after parenting, and retry failed startup
     // setup. A layered window can be WS_VISIBLE without drawing anything.
-    if ((attached && !wasAttached) ||
-        !GetLayeredWindowAttributes(hWnd, NULL, NULL, NULL)) {
-        if (!SetLayeredWindowAttributes(hWnd, g_transparentKey, 0, LWA_COLORKEY)) return;
-        InvalidateRect(hWnd, NULL, FALSE);
-    }
-    RECT taskbarRect = {}, client = {};
-    HMONITOR taskbarMonitor = MonitorFromWindow(g_hTaskbar, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO monitor = {sizeof(monitor)};
-    if (!GetWindowRect(g_hTaskbar, &taskbarRect) ||
-        !GetClientRect(g_hTaskbar, &client) ||
-        !GetMonitorInfoW(taskbarMonitor, &monitor)) {
+    if (attached && !wasAttached) InvalidateRect(hWnd, NULL, FALSE);
+    TaskbarLayoutSnapshot bar;
+    bool open;
+    if (!TaskbarGeometry(taskbar, bar, &open) || (!attached && !open)) {
         ShowWindow(hWnd, SW_HIDE);
         return;
     }
-    TaskbarEdge edge = DetectTaskbarEdge(Bounds(taskbarRect), Bounds(monitor.rcMonitor));
-    int width = client.right - client.left;
-    int height = client.bottom - client.top;
-    bool horizontal = edge == TaskbarEdge::Bottom || edge == TaskbarEdge::Top;
-    if (!horizontal) {
-        // A side taskbar is a narrow strip; the readings cannot live in it.
-        ShowWindow(hWnd, SW_HIDE);
-        return;
-    }
-    // A real child window is covered by whatever covers the taskbar, so no
-    // separate fullscreen test is needed.
+    const bool edgeChanged = bar.edge != g_taskbarEdge;
+    const bool side = IsSideTaskbar(bar.edge);
+    if (side != IsSideTaskbar(g_taskbarEdge)) std::swap(g_curWidth, g_monitorHeight);
+    g_taskbarEdge = bar.edge;
+    int& thickness = side ? g_curWidth : g_monitorHeight;
+    const int length = side ? bar.height : bar.width;
+    const int required = side ? g_monitorHeight : g_curWidth;
+    const int cross = side ? bar.width : bar.height;
 
-    // Fill the taskbar band so the readings sit on the same surface as the
-    // system clock, at whatever DPI and taskbar size the shell uses.
-    if (g_monitorHeight != height) {
-        g_monitorHeight = height;
-        InvalidateRect(hWnd, NULL, FALSE);
-    }
     // The measurement itself happens on the worker thread, so this never blocks.
     // Ask for a fresh scan when the shell reported a layout change; otherwise
     // the worker refreshes the snapshot on its own.
-    if (layoutChanged) RequestScan();
+    if (layoutChanged || edgeChanged || thickness != cross) RequestScan();
     TaskbarLayoutSnapshot snapshot;
     {
         AcquireSRWLockShared(&g_layoutLock);
@@ -399,22 +355,31 @@ void SyncWithTaskbar(HWND hWnd) {
     }
     ULONGLONG now = GetTickCount64();
 
-    int trayLeft = width;
-    std::vector<OccupiedSpan> occupied;
-    bool knownLayout = false;
-    if (snapshot.CanReuse(width, height, now)) {
-        occupied = snapshot.spans;
-        trayLeft = snapshot.trayLeft;
-        knownLayout = true;
-    }
-    int preferredX = PreferredTaskbarX(width, trayLeft);
-    std::optional<int> freeX = knownLayout
-        ? FindFreeTaskbarPosition(width, g_curWidth, preferredX, occupied)
+    bool knownLayout = snapshot.CanReuse(bar.width, bar.height, now, bar.edge);
+    int trayStart = knownLayout ? snapshot.trayStart : length;
+    int preferred = PreferredPosition(length, required, trayStart);
+    TaskbarGap gap = {0, length};
+    auto freePosition = knownLayout
+        ? FindFreeTaskbarPosition(length, required, preferred, std::move(snapshot.spans), 8, &gap)
         : std::nullopt;
-    // Prefer a clear gap. When the taskbar is crowded, keep the preferred spot
-    // inside the taskbar instead of floating over the desktop.
-    int targetX = freeX ? *freeX : std::clamp(preferredX, 0, std::max(0, width - g_curWidth));
-    PlaceWindow(hWnd, targetX, 0, attached);
+    if (edgeChanged || thickness != cross || g_availableLength != gap.length) {
+        thickness = cross;
+        g_availableLength = gap.length;
+        InvalidateRect(hWnd, NULL, FALSE);
+        if (g_hSettingsWnd) {
+            if (edgeChanged) SendMessageW(g_hSettingsWnd, WM_TASKBAR_SYNC, 0, 0);
+            InvalidateRect(g_hSettingsWnd, NULL, FALSE);
+        }
+    }
+    int target = freePosition.value_or(knownLayout ? gap.start :
+        std::clamp(preferred, 0, std::max(0, trayStart - required)));
+    int extent = freePosition ? required : knownLayout ? gap.length : std::min(required, trayStart);
+    if (extent <= 0) {
+        ShowWindow(hWnd, SW_HIDE);
+        return;
+    }
+    PlaceWindow(hWnd, side ? 0 : target, side ? target : 0,
+                side ? cross : extent, side ? extent : cross, attached);
 }
 
 void TickTaskbarPlacement(HWND hWnd) { SyncWithTaskbar(hWnd); }

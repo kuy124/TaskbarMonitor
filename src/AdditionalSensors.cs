@@ -9,8 +9,10 @@ using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Xml;
+using Microsoft.Win32;
 
 
 namespace TaskbarMonitor.Sensors
@@ -31,10 +33,12 @@ namespace TaskbarMonitor.Sensors
             name = (name ?? "").ToLowerInvariant();
             if (name.Contains("memory") || name.Contains("vram") || name.Contains("vrm") || name.Contains("distance") ||
                 name.Contains("limit") || name.Contains("critical") || name.Contains("tjmax") || name.Contains("maximum")) return 0;
+            name = Regex.Replace(name, @"^(cpu|gpu)[0-9]+(?= |$)", "$1");
             if (name == "cpu gt cores" || name == "gt cores" || name == "gpu" || name == "igpu" || name == "dgpu" ||
                 name.StartsWith("gpu core") || name.StartsWith("gpu diode") || name.StartsWith("gpu temperature") ||
                 name.StartsWith("gpu hot") || name.StartsWith("gpu junction") || name.StartsWith("gpu edge")) return 2;
-            if (name == "cpu" || name == "cpu temperature" || name.StartsWith("cpu package") || name.StartsWith("cpu core") ||
+            if (name == "cpu" || name == "cpu temperature" || name == "cpu diode" ||
+                Regex.IsMatch(name, @"^cpu #[0-9]+ / core #[0-9]+$") || name.StartsWith("cpu package") || name.StartsWith("cpu core") ||
                 name.StartsWith("cpu ia cores") || name.StartsWith("cpu (tdie)") || name.StartsWith("cpu (tctl/tdie)")) return 1;
             return 0;
         }
@@ -71,6 +75,42 @@ namespace TaskbarMonitor.Sensors
                 if (end < 0) return;
                 ParseAida(Encoding.Default.GetString(bytes, 0, end), ref cpu, ref gpu);
             }
+        }
+
+        private static void ReadAidaValue(string id, string label, string text, ref double cpu, ref double gpu)
+        {
+            double value;
+            if (!String.IsNullOrEmpty(id) && id.StartsWith("T", StringComparison.OrdinalIgnoreCase) &&
+                Double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value))
+                Reading(label, value, ref cpu, ref gpu);
+        }
+
+        private static void ReadAidaRegistry(RegistryKey key, ref double cpu, ref double gpu)
+        {
+            if (key == null) return;
+            foreach (string name in key.GetValueNames())
+            {
+                if (!name.StartsWith("Value.T", StringComparison.OrdinalIgnoreCase)) continue;
+                string id = name.Substring(6);
+                ReadAidaValue(id, key.GetValue("Label." + id) as string, key.GetValue(name) as string, ref cpu, ref gpu);
+            }
+        }
+
+        private static void AidaRegistry(ref double cpu, ref double gpu)
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\FinalWire\AIDA64\SensorValues"))
+                ReadAidaRegistry(key, ref cpu, ref gpu);
+        }
+
+        private static void AidaWmi(ref double cpu, ref double gpu)
+        {
+            EnumerationOptions options = new EnumerationOptions { Timeout = TimeSpan.FromSeconds(1), ReturnImmediately = false };
+            using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(new ManagementScope(@"root\WMI"),
+                new ObjectQuery("SELECT ID, Label, Value FROM AIDA64_SensorValues WHERE Type = 'T'"), options))
+            using (ManagementObjectCollection sensors = searcher.Get())
+                foreach (ManagementObject sensor in sensors)
+                    using (sensor)
+                        ReadAidaValue(sensor["ID"] as string, sensor["Label"] as string, sensor["Value"] as string, ref cpu, ref gpu);
         }
 
         private static int WmiTarget(string parent, string name)
@@ -217,10 +257,18 @@ namespace TaskbarMonitor.Sensors
                 Prefer(externalGpu, 9, false, ref cachedGpu, ref cachedGpuSource);
                 if (SensorSource.Better(13, cachedCpuSource, true) && SensorSource.Better(13, cpuSource, true))
                     IgnoreUnavailable(delegate { Prefer(CoreTemp(), 13, true, ref cachedCpu, ref cachedCpuSource); });
-                externalCpu = externalGpu = -1;
-                IgnoreUnavailable(delegate { Aida(ref externalCpu, ref externalGpu); });
-                Prefer(externalCpu, 7, true, ref cachedCpu, ref cachedCpuSource);
-                Prefer(externalGpu, 7, false, ref cachedGpu, ref cachedGpuSource);
+                foreach (Action read in new Action[] {
+                    delegate { Aida(ref externalCpu, ref externalGpu); },
+                    delegate { AidaRegistry(ref externalCpu, ref externalGpu); },
+                    delegate { AidaWmi(ref externalCpu, ref externalGpu); }
+                })
+                {
+                    if (!SensorSource.Better(7, cachedCpuSource, true) && !SensorSource.Better(7, cachedGpuSource, false)) break;
+                    externalCpu = externalGpu = -1;
+                    IgnoreUnavailable(read);
+                    Prefer(externalCpu, 7, true, ref cachedCpu, ref cachedCpuSource);
+                    Prefer(externalGpu, 7, false, ref cachedGpu, ref cachedGpuSource);
+                }
                 foreach (string provider in new[] { "LibreHardwareMonitor", "OpenHardwareMonitor" })
                 {
                     externalCpu = externalGpu = -1;

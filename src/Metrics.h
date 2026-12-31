@@ -28,4 +28,3 @@ void UpdateAllMetrics();
 SystemMetrics GetLatestMetrics();
 bool RequestHardwareSensorRefresh();
 HardwareSensorStatus GetHardwareSensorStatus();
-void FormatSpeed(double speedBytes, wchar_t* outBuf, size_t size);

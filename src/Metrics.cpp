@@ -540,7 +540,3 @@ HardwareSensorStatus GetHardwareSensorStatus() {
     std::lock_guard<std::mutex> lock(sampling::g_mutex);
     return sampling::g_sensorSnapshot;
 }
-
-void FormatSpeed(double speedBytes, wchar_t* outBuf, size_t size) {
-    FormatNetworkSpeed(speedBytes, g_config.netUnit == NET_UNIT_BITS, outBuf, size);
-}

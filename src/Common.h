@@ -9,6 +9,9 @@
 
 #define _WIN32_WINNT 0x0601
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 
 #include <windows.h>
 #include <commctrl.h>
@@ -36,12 +39,17 @@
 #ifndef DWMWA_EXCLUDED_FROM_PEEK
 #define DWMWA_EXCLUDED_FROM_PEEK 12
 #endif
+#ifndef WM_POINTERWHEEL
+#define WM_POINTERWHEEL 0x024E
+#define WM_POINTERHWHEEL 0x024F
+#endif
 
 #define COLOR_TRANSPARENT_KEY RGB(1, 1, 1)
 
 #define TIMER_METRICS 1
 #define TIMER_PLACEMENT 2
 #define TIMER_ELEVATION 5
+#define TIMER_SCROLL 6
 #define WM_TRAYICON (WM_USER + 1)
 #define WM_TASKBAR_SYNC (WM_APP + 1)
 #define WM_METRICS_READY (WM_APP + 2)
@@ -72,6 +80,7 @@
 #define IDC_EDIT_OFFSETY     1014
 #define IDC_EDIT_SPACING     1015
 #define IDC_CHK_DIVIDERS     1016
+#define IDC_COMBO_ROWS       1018
 
 #define IDC_COMBO_FONT       1020
 #define IDC_EDIT_FONTSIZE    1021

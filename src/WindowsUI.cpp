@@ -1,6 +1,7 @@
 #include "WindowsUI.h"
 #include "Config.h"
 #include "Resource.h"
+#include "TaskbarPlacement.h"
 #include <objidl.h>
 #include <oleacc.h>
 #include <gdiplus.h>
@@ -159,8 +160,8 @@ void Style::SetTheme(HWND hwnd, int mode) {
 }
 
 void Style::ClearFonts() {
-    for (HFONT font : {title, body, strong, small, icons, symbols}) if (font) DeleteObject(font);
-    title = body = strong = small = icons = symbols = nullptr;
+    for (HFONT font : {title, body, strong, caption, icons, symbols}) if (font) DeleteObject(font);
+    title = body = strong = caption = icons = symbols = nullptr;
 }
 
 static bool FontAvailable(const wchar_t* name) {
@@ -193,7 +194,7 @@ void Style::SetDpi(HWND hwnd, UINT value, int titleSize) {
     title = make(titleSize, FW_SEMIBOLD, FontAvailable(L"Segoe UI Variable Display") ? L"Segoe UI Variable Display" : face);
     body = make(14, FW_NORMAL, face);
     strong = make(14, FW_SEMIBOLD, face);
-    small = make(12, FW_NORMAL, face);
+    caption = make(12, FW_NORMAL, face);
     icons = make(18, FW_NORMAL, IconFace());
     symbols = make(12, FW_NORMAL, IconFace());
     if (hwnd) EnumChildWindows(hwnd, [](HWND child, LPARAM font) -> BOOL {
@@ -251,7 +252,7 @@ void Style::Button(const NMCUSTOMDRAW& draw, COLORREF backdrop, bool primary, CO
 static void DialogFonts(HWND dialog, Style& style) {
     style.SetDpi(dialog, WindowDpi(dialog), 20);
     SendDlgItemMessageW(dialog, IDC_DIALOG_TITLE, WM_SETFONT, (WPARAM)style.title, FALSE);
-    SendDlgItemMessageW(dialog, IDC_DIALOG_NOTE, WM_SETFONT, (WPARAM)style.small, FALSE);
+    SendDlgItemMessageW(dialog, IDC_DIALOG_NOTE, WM_SETFONT, (WPARAM)style.caption, FALSE);
 }
 
 // Leave sizing, keyboard traversal and default-button behavior to the dialog manager.
@@ -355,7 +356,7 @@ static LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-UINT ShowTrayMenu(HWND owner, POINT anchor, int mode, bool clickThrough) {
+UINT ShowTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool clickThrough) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
     TrayItem items[] = {
@@ -389,8 +390,17 @@ UINT ShowTrayMenu(HWND owner, POINT anchor, int mode, bool clickThrough) {
     }
     SetMenuDefaultItem(menu, ID_TRAY_SETTINGS, FALSE);
     SetForegroundWindow(owner);
-    UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_CENTERALIGN | TPM_BOTTOMALIGN,
-                                 anchor.x, anchor.y, 0, owner, NULL);
+    POINT anchor = {(icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2};
+    UINT flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+    if (IsSideTaskbar(edge)) {
+        anchor.x = edge == TaskbarEdge::Left ? icon.right : icon.left;
+        flags |= TPM_VCENTERALIGN | (edge == TaskbarEdge::Left ? TPM_LEFTALIGN : TPM_RIGHTALIGN);
+    } else {
+        anchor.y = edge == TaskbarEdge::Top ? icon.bottom : icon.top;
+        flags |= TPM_VERTICAL | TPM_CENTERALIGN | (edge == TaskbarEdge::Top ? TPM_TOPALIGN : TPM_BOTTOMALIGN);
+    }
+    TPMPARAMS params = {sizeof(params), icon};
+    UINT command = TrackPopupMenuEx(menu, flags, anchor.x, anchor.y, owner, &params);
     PostMessageW(owner, WM_NULL, 0, 0);
     if (custom) RemoveWindowSubclass(owner, MenuProc, 1);
     DestroyMenu(menu);

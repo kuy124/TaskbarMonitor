@@ -13,4 +13,6 @@ struct ThemeColors {
 extern ThemeColors g_theme;
 extern COLORREF g_transparentKey;
 
+struct MonitorConfig;
+ThemeColors ResolveTheme(const MonitorConfig& config, COLORREF& surface);
 void UpdateThemeColors();

@@ -1,6 +1,8 @@
 #pragma once
 #include "Common.h"
 
+enum class TaskbarEdge;
+
 namespace ui {
 UINT WindowDpi(HWND window);
 const wchar_t* IconFace();
@@ -8,7 +10,7 @@ double Luminance(COLORREF color);
 bool HighContrast();
 void FitWindow(HWND window, int width, int height);
 void StyleDialog(HWND dialog, int primary);
-UINT ShowTrayMenu(HWND owner, POINT anchor, int mode, bool clickThrough);
+UINT ShowTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool clickThrough);
 void Fill(HDC dc, RECT rect, COLORREF color);
 void Box(HDC dc, RECT rect, int radius, COLORREF fill, COLORREF border = CLR_INVALID, int stroke = 1);
 void Text(HDC dc, RECT rect, HFONT font, COLORREF color, const wchar_t* text, UINT align = DT_LEFT);
@@ -18,7 +20,7 @@ struct Style {
     UINT dpi = 96;
     bool dark = false, highContrast = false;
     COLORREF window, card, control, edge, stroke, text, secondary, accent, onAccent, hover, selected, disabled;
-    HFONT title = nullptr, body = nullptr, strong = nullptr, small = nullptr, icons = nullptr, symbols = nullptr;
+    HFONT title = nullptr, body = nullptr, strong = nullptr, caption = nullptr, icons = nullptr, symbols = nullptr;
 
     int px(int value) const { return MulDiv(value, dpi, 96); }
     void SetTheme(HWND hwnd, int mode = 0);

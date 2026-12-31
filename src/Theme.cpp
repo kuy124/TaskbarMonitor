@@ -3,7 +3,6 @@
 #include "WindowsUI.h"
 #include <initializer_list>
 
-extern HWND g_hWnd;
 COLORREF g_transparentKey = RGB(1, 1, 1);
 
 static constexpr ThemeColors dark = {
@@ -40,34 +39,42 @@ static COLORREF Readable(COLORREF color, double background) {
     return result;
 }
 
-void UpdateThemeColors() {
+ThemeColors ResolveTheme(const MonitorConfig& config, COLORREF& surface) {
     const bool highContrast = ui::HighContrast();
-    const COLORREF surface = highContrast ? GetSysColor(COLOR_WINDOW) : TaskbarBackground();
+    surface = highContrast ? GetSysColor(COLOR_WINDOW) : TaskbarBackground();
     const bool systemLight = ui::Luminance(surface) > .179;
-    if (g_config.themeMode == THEME_CUSTOM) {
-        g_theme = {g_config.colDivider, g_config.colLabel, g_config.colValue,
-                   g_config.colNetUp, g_config.colNetDown, g_config.colBackground};
-    } else if (highContrast && g_config.themeMode == THEME_AUTO) {
+    ThemeColors theme;
+    if (config.themeMode == THEME_CUSTOM) {
+        theme = {config.colDivider, config.colLabel, config.colValue,
+                 config.colNetUp, config.colNetDown, config.colBackground};
+    } else if (highContrast && config.themeMode == THEME_AUTO) {
         COLORREF text = GetSysColor(COLOR_WINDOWTEXT);
-        g_theme = {text, text, text, text, text, surface};
+        theme = {text, text, text, text, text, surface};
     } else {
-        bool useLight = g_config.themeMode == THEME_AUTO ? systemLight : g_config.themeMode == THEME_LIGHT;
-        g_theme = useLight ? light : dark;
-        if (g_config.transparentBg && g_config.autoContrast)
-            g_theme.divider = systemLight ? light.divider : dark.divider;
+        bool useLight = config.themeMode == THEME_AUTO ? systemLight : config.themeMode == THEME_LIGHT;
+        theme = useLight ? light : dark;
+        if (config.transparentBg && config.autoContrast)
+            theme.divider = systemLight ? light.divider : dark.divider;
     }
 
-    double background = ui::Luminance(g_config.transparentBg ? surface : g_theme.background);
-    if (g_config.autoContrast) {
-        for (auto* color : {&g_theme.label, &g_theme.value, &g_theme.upload, &g_theme.download})
+    if (!config.transparentBg) surface = theme.background;
+    double background = ui::Luminance(surface);
+    if (config.autoContrast) {
+        for (auto* color : {&theme.label, &theme.value, &theme.upload, &theme.download})
             *color = Readable(*color, background);
-        if (g_config.themeMode == THEME_CUSTOM) g_theme.divider = Readable(g_theme.divider, background);
+        if (config.themeMode == THEME_CUSTOM) theme.divider = Readable(theme.divider, background);
     }
+    return theme;
+}
+
+void UpdateThemeColors() {
+    COLORREF surface;
+    g_theme = ResolveTheme(g_config, surface);
+    double background = ui::Luminance(surface);
     // Grayscale text edges blend with the key before the shell removes it.
     g_transparentKey = background > .179 ? RGB(254,254,254) : RGB(1,1,1);
     while (g_transparentKey == g_theme.background || g_transparentKey == g_theme.label ||
            g_transparentKey == g_theme.value || g_transparentKey == g_theme.upload ||
            g_transparentKey == g_theme.download || g_transparentKey == g_theme.divider)
         g_transparentKey += background > .179 ? -1 : 1;
-    if (g_hWnd && IsWindow(g_hWnd)) SetLayeredWindowAttributes(g_hWnd, g_transparentKey, 0, LWA_COLORKEY);
 }
