@@ -1,97 +1,154 @@
 # <img src="assets/logo.svg" alt="" width="36" height="36"> TaskbarMonitor
 
-See upload and download speeds, CPU and GPU usage and temperatures, memory, disk activity, free space, battery, and uptime in the Windows taskbar.
+See network speeds, CPU and GPU usage, temperatures, memory, disk activity, free space, battery level, and uptime on your Windows taskbar.
 
-**[Download TaskbarMonitor for Windows](https://github.com/kuy124/TaskbarMonitor/releases/latest)** · [Taskbar layout](#fit-the-readings-to-your-taskbar) · [Screenshots](#screenshots) · [Temperature setup](#cpu-and-gpu-temperatures)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/taskbar-dark.png">
+  <img src="screenshots/taskbar.png" alt="All readings in two rows, from upload and download speeds on the left to battery and uptime on the right">
+</picture>
 
-| Light taskbar | Dark taskbar |
-| :---: | :---: |
-| ![Two rows of example readings on a light taskbar](screenshots/taskbar.png) | ![The same readings on a dark taskbar](screenshots/taskbar-dark.png) |
+**[Download for Windows](https://github.com/kuy124/TaskbarMonitor/releases/latest)** · [Examples](#taskbar-examples) · [Scrolling](#scroll-through-readings) · [Layout](#fit-the-readings-to-your-taskbar) · [Temperatures](#cpu-and-gpu-temperatures) · [Screenshots](#screenshots)
 
 ## Quick start
 
-1. Download the `TaskbarMonitor` ZIP under **Assets**, extract it, and run `TaskbarMonitor.exe`.
-2. Choose whether to start with Windows. For temperatures, select **Use sensors**, **Use estimates**, or **Decide later**.
-3. Double-click the tray icon to open **Settings**. If it’s hidden, look under the arrow beside the clock. For a compact layout, choose **Metrics → Essentials**, check the preview, then click **Apply**.
+1. Under **Assets** on the release page, download the ZIP with the app name and version, such as `TaskbarMonitor.1.2.12.zip`. Skip the **Source code** files.
+2. Right-click the ZIP, choose **Extract All**, then open the `TaskbarMonitor` folder and run `TaskbarMonitor.exe`.
+3. Review the license and choose whether to start with Windows. For temperatures, choose **Use sensors** for hardware readings, **Use estimates** to skip sensor setup, or **Decide later**.
+4. Click the readings to open **Settings**. For a compact display, choose **Metrics → Essentials** and click **Apply**.
+
+You can also open Settings by double-clicking the TaskbarMonitor icon in the system tray beside the clock. If the icon is hidden, click the up arrow to find it.
 
 <details>
-<summary>Setup screenshots: license, startup, temperature options, and sensor access</summary>
+<summary>First-run screenshots: license, startup, and temperature choices</summary>
 
 | Light | Dark |
 | :---: | :---: |
-| ![License agreement in light mode](screenshots/license.png) | ![License agreement in dark mode](screenshots/license-dark.png) |
-| ![Choice to start with Windows in light mode](screenshots/startup.png) | ![Choice to start with Windows in dark mode](screenshots/startup-dark.png) |
-| ![Sensor, estimate, and decide later options in light mode](screenshots/temperature-choice.png) | ![Sensor, estimate, and decide later options in dark mode](screenshots/temperature-choice-dark.png) |
-| ![Sensor access prompt in light mode](screenshots/sensor-access.png) | ![Sensor access prompt in dark mode](screenshots/sensor-access-dark.png) |
+| ![License agreement](screenshots/license.png) | ![License agreement in dark mode](screenshots/license-dark.png) |
+| ![Start with Windows or keep the current setting](screenshots/startup.png) | ![Startup options in dark mode](screenshots/startup-dark.png) |
+| ![Choose sensors, estimates, or decide later](screenshots/temperature-choice.png) | ![Temperature choices in dark mode](screenshots/temperature-choice-dark.png) |
+| ![Prompt for administrator approval to read sensors](screenshots/sensor-access.png) | ![Sensor access prompt in dark mode](screenshots/sensor-access-dark.png) |
 
 </details>
+
+## Taskbar examples
+
+In **Settings → Metrics**, pick a preset and adjust the checkboxes to choose what appears. To match the examples below, choose **One row** or **Two rows** under **Position → Reading rows**. The preview uses sample values. Click **Apply** to see live readings on your taskbar.
+
+### Essentials in one row
+
+Track network speed, CPU usage, and memory. Here, **↑** shows an upload speed of 2.6 Mbps and **↓** shows a download speed of 46.7 Mbps.
+
+![Essentials showing upload, download, CPU usage, and memory in one row](screenshots/essentials.png)
+
+### Performance in two rows
+
+Compare CPU and GPU usage with their temperatures. The `~` marks an estimate. The last column shows 5% disk activity and 186 GB free on the C drive.
+
+![Performance showing CPU and GPU usage, estimated temperatures, memory, and 186 GB free on C:](screenshots/performance.png)
+
+### All readings
+
+Choose **All readings** to combine both presets and add battery level and uptime, as shown at the top of this page.
+
+<details>
+<summary>Show the Metrics settings for All readings and Essentials</summary>
+
+| All readings | Essentials |
+| :---: | :---: |
+| ![Metrics with all nine options selected and a two-row preview](screenshots/settings.png) | ![Metrics with Network speed, CPU usage, and Memory selected](screenshots/settings-dark.png) |
+
+Select **Network speed** to switch **Network units** between bits per second (Mbps) and bytes per second (MB/s). Select **Disk activity and free space** to choose a **Drive**. A disconnected drive keeps its letter and appears as **offline**.
+
+</details>
+
+## Scroll through readings
+
+If the readings don’t all fit, point at them and **use the mouse wheel or slide two fingers on the touchpad**. The thin bar shows your position and fades when you stop.
+
+| Before scrolling | Scrolled to the end |
+| :---: | :---: |
+| ![Network speeds, CPU and GPU usage, and temperatures](screenshots/scroll-start.png) | ![Memory, disk, battery, and uptime with the scroll indicator at the right](screenshots/scroll-end.png) |
+
+**Can’t click or scroll the readings?** Right-click the tray icon and turn off **Click-through mode**. Turn it on again when you want to use the taskbar buttons underneath the readings.
 
 ## Fit the readings to your taskbar
 
-TaskbarMonitor follows the main Windows taskbar when you move it to the **top, bottom, left, or right**. You can leave Settings open while you switch edges. The preview updates and keeps your unsaved selections.
+TaskbarMonitor follows the main Windows taskbar. Open **Settings → Position** to adjust the layout.
+
+- **Top or bottom:** **Automatic** uses one row on a short taskbar when it fits. Choose **Two rows** to save horizontal space.
+- **Left or right:** Readings stack vertically. On narrow bars, labels sit above the values. **Reading rows** becomes available again when you move the taskbar back to the top or bottom.
+- **Near the clock:** Set **Monitor alignment** to **Next to system tray**. An offset of `12` leaves a 12-pixel gap when space allows.
+
+If the preview says **only … px free**, reduce **Reading gap** or turn off a few readings in **Metrics**.
 
 <details>
-<summary>Where to change the taskbar position in Windows</summary>
+<summary>Position screenshots for horizontal and vertical taskbars</summary>
 
-- **Windows 11:** Open **Settings → Personalization → Taskbar → Taskbar behaviors → Taskbar position**. Microsoft introduced this option gradually for [24H2 and 25H2](https://support.microsoft.com/en-us/servicing/os/windows-11/2026/08/kb5120998-windows-11-24h2-25h2-update) and [26H1](https://support.microsoft.com/en-us/servicing/os/windows-11/2026/09/kb5124006-windows-11-26h1-update). Some builds only offer bottom placement. The rollout notes list the smaller taskbar and Search box as top/bottom options only.
-- **Windows 10:** [Unlock the taskbar](https://support.microsoft.com/en-us/windows/customize-the-taskbar-in-windows-0657a50f-0cc7-dbfd-ae6b-05020b195b07), then right-click it and choose **Taskbar settings → Taskbar location on screen**.
+| Automatic, two rows | One row |
+| :---: | :---: |
+| ![Bottom taskbar with automatic rows and a 12-pixel horizontal offset](screenshots/position.png) | ![Bottom taskbar with one row selected](screenshots/position-dark.png) |
 
-Windows controls which edges are available. TaskbarMonitor positions the readings within the taskbar you choose.
+| Left taskbar | Right taskbar |
+| :---: | :---: |
+| ![All readings stacked on a left taskbar](screenshots/position-left.png) | ![Essentials stacked on a right taskbar](screenshots/position-right-dark.png) |
+
+**Offset** moves the readings along the taskbar. **Nudge** moves them across it.
+
+Windows controls which edges you can use. On Windows 11, look for **Settings → Personalization → Taskbar → Taskbar behaviors → Taskbar position**. Some versions only support the bottom edge. On Windows 10, unlock the taskbar and choose **Taskbar settings → Taskbar location on screen**.
 
 </details>
 
-In **Metrics**, start with a preset, then check or clear individual readings:
+## CPU and GPU temperatures
 
-- **Essentials** shows network speed, CPU usage, and memory.
-- **Performance** shows CPU and GPU usage and temperatures, memory, disk activity, and free space.
-- **All readings** combines both sets and adds battery and uptime.
+`~54°C` means TaskbarMonitor estimated the temperature from activity. `54°C` is a sensor reading. `N/A` means the reading is unavailable.
 
-**Drive** and **Network units** become available when you select their readings. If you disconnect a drive, Settings keeps its letter and marks it **offline**.
+To use hardware sensors:
 
-| Taskbar edge | Layout | Controls in **Position** |
-| :--- | :--- | :--- |
-| **Top or bottom** | **Automatic** uses one row on a short taskbar when it fits. Otherwise it pairs related readings in two rows. | Choose **One row** or **Two rows** to override Automatic. **Horizontal offset** moves the monitor along the bar. **Vertical nudge** moves the text up or down. |
-| **Left or right** | Readings stack vertically with upright text. On narrow bars, labels sit above their values. Long values can use smaller text without changing your saved font size. | **Left** alignment becomes **Top**. Use **Vertical offset** to move along the bar and **Horizontal nudge** to shift the text sideways. **Reading rows** is disabled until you return to the top or bottom, when your previous choice takes effect again. |
+1. Open **Settings → Temperatures**, turn on **Use built-in hardware sensors**, and click **Apply**.
+2. Click **Refresh sensors**. When readings appear, click **Use detected readings** to show them on the taskbar.
 
-**Monitor alignment** sets a preferred position. For example, choose **Next to system tray** and set the offset to **12** to leave 12 pixels before the tray when space allows. TaskbarMonitor looks for the nearest gap between Windows controls. On a crowded taskbar, readings can overlap app buttons. If the readings extend past the start of the system tray, the monitor scales them down to keep the tray accessible.
+If a reading is missing, try **Enable sensor access** or **Install sensor driver** if offered. Windows may ask for administrator approval to read sensors or install the PawnIO driver. Sensor availability depends on your hardware.
 
-The preview in **Metrics**, **Position**, **Text**, and **Colors** shows sample values and the space they need in pixels. If the preview reports too little free space, try **Essentials**, reduce **Reading gap**, or clear a few readings. On a horizontal bar, **Two rows** can also save space.
+<details>
+<summary>Temperature screenshots and AIDA64 setup</summary>
 
-Click **Apply** to save and see the layout on your taskbar while keeping Settings open. **Cancel** discards only changes you haven’t applied.
+| Light | Dark |
+| :---: | :---: |
+| ![Measured temperatures from CPU Package and GPU Core](screenshots/temperatures.png) | ![Detected sensors and temperature controls in dark mode](screenshots/temperatures-dark.png) |
+
+If you use **AIDA64**, open **Preferences → Hardware Monitoring → External Applications** in AIDA64. Select the CPU and GPU temperatures to export and keep AIDA64 running. TaskbarMonitor checks shared memory first, then the Registry and WMI for missing readings.
+
+</details>
 
 ## Screenshots
 
-The taskbar and Settings can follow Windows or use different themes. Choose **Colors → Monitor palette** for the taskbar and **System → Settings theme** for Settings and the tray menu. Select a screenshot to see it at full size.
+Right-click the tray icon to open **Settings** or **Task Manager**, refresh the theme, toggle click-through, or exit. A check mark means click-through is on.
 
-| Settings | Light | Dark |
-| :--- | :---: | :---: |
-| **Metrics** | ![All readings in two rows on a top taskbar](screenshots/settings.png) | ![Essentials in one row on a short top taskbar](screenshots/settings-dark.png) |
-| **Position: bottom** | ![Automatic rows, alignment, offsets, spacing, and dividers](screenshots/position.png) | ![One row selected in dark mode](screenshots/position-dark.png) |
-| **Position: sides** | ![Left taskbar with all readings stacked vertically](screenshots/position-left.png) | ![Right taskbar with the compact Essentials selection](screenshots/position-right-dark.png) |
-| **Text** | ![Preview the taskbar font, size, and weight](screenshots/text.png) | ![Text preview in dark mode](screenshots/text-dark.png) |
-| **Colors** | ![Follow Windows with a transparent background and automatic contrast](screenshots/colors.png) | ![Custom palette with six editable color swatches](screenshots/colors-dark.png) |
-| **System** | ![Set the refresh interval, theme, startup, click-through, and updates](screenshots/system.png) | ![System settings in dark mode](screenshots/system-dark.png) |
-| **Temperatures** | ![Example CPU and GPU readings and their sensor sources](screenshots/temperatures.png) | ![Temperatures in dark mode](screenshots/temperatures-dark.png) |
-
-Right-click the tray icon to open **Task Manager**, refresh the theme, or toggle **Click-through mode**. The menu opens toward the desktop from the current edge. With click-through on, clicks on the readings go to the taskbar underneath. You can still open Settings from the tray icon.
-
-| Light tray menu | Dark tray menu |
+| Click-through off | Click-through on |
 | :---: | :---: |
-| ![Tray menu with click-through off](screenshots/tray-menu.png) | ![Tray menu with click-through on](screenshots/tray-menu-dark.png) |
+| ![Light tray menu with Click-through mode unchecked](screenshots/tray-menu.png) | ![Dark tray menu with Click-through mode checked](screenshots/tray-menu-dark.png) |
 
-## CPU and GPU temperatures
+<details>
+<summary>Text, colors, startup, and updates in light and dark mode</summary>
 
-The screenshots show example readings. Available sensors depend on your hardware. A `~` before a temperature means TaskbarMonitor estimated it from CPU or GPU activity.
+**Text** lets you preview the font, size, and weight. In **Colors → Monitor palette**, select **Follow Windows** or choose **Custom** to edit individual colors.
 
-To switch to measured temperatures, open **Settings → Temperatures**, turn on **Use built-in hardware sensors**, and click **Apply**. Choose **Refresh sensors**, then **Use detected readings** to show them on the taskbar.
+| Light | Dark |
+| :---: | :---: |
+| ![Taskbar font and size preview](screenshots/text.png) | ![Font preview in dark mode](screenshots/text-dark.png) |
+| ![Follow Windows with a transparent background and automatic contrast](screenshots/colors.png) | ![Custom palette with separate upload and download colors](screenshots/colors-dark.png) |
 
-If a sensor shows `N/A`, try **Enable sensor access** or **Install sensor driver** if offered. Windows may ask for administrator permission.
+In **System**, set the refresh interval (`1000` ms is one second), startup, and automatic update checks. **Settings theme** changes Settings and the tray menu independently of the taskbar colors.
 
-If you already use AIDA64, enable CPU/GPU sensor exports under **Preferences → Hardware Monitoring → External Applications**. TaskbarMonitor reads shared memory first, then Registry and WMI for missing readings. Keep AIDA64 running with the readings selected for export.
+| Light | Dark |
+| :---: | :---: |
+| ![System settings with automatic updates on](screenshots/system.png) | ![Startup, click-through, and update controls in dark mode](screenshots/system-dark.png) |
+
+</details>
 
 ## Remove TaskbarMonitor
 
-Turn off **Start with Windows** under **Settings → System**, choose **Exit Monitor** from the tray menu, and delete the extracted app folder.
+Turn off **Settings → System → Start with Windows** and click **Apply**. Right-click the tray icon, choose **Exit Monitor**, then delete the extracted `TaskbarMonitor` folder.
 
 <details>
 <summary>Build from source</summary>
@@ -104,8 +161,8 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The layout tests simulate Explorer windows on a separate desktop, including edge changes, auto-hide, and crowded taskbars. The gallery shows Settings previews with sample dimensions. Native Explorer measurements were checked on a Windows 11 23H2 bottom taskbar. Top and side placement still need confirmation on Windows 10 and Windows 11 builds with movable taskbars.
+The layout tests simulate Explorer windows on a separate desktop, including edge changes, auto-hide, and crowded taskbars. The Settings previews use sample dimensions. Native Explorer measurements were checked on a Windows 11 23H2 bottom taskbar. Top and side placement still need confirmation across Windows versions with movable taskbars.
 
 </details>
 
-TaskbarMonitor is MIT-licensed. For bundled components, see **Settings → Temperatures → Source and licenses**.
+TaskbarMonitor uses the MIT license. For bundled components, see **Settings → Temperatures → Source and licenses**.
