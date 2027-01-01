@@ -67,6 +67,20 @@ int main() {
     TickTaskbarPlacement(monitor);
     assert(IsAttachedToTaskbar(monitor, taskbar));
     assert(IsWindowVisible(monitor));
+    // Auto-hide keeps the child attached but should not draw a frame on every tick.
+    assert(MoveWindow(taskbar, info.rcMonitor.left, info.rcMonitor.bottom - 2,
+                      info.rcMonitor.right - info.rcMonitor.left, 48, FALSE));
+    TickTaskbarPlacement(monitor);
+    assert(ValidateRect(monitor, nullptr));
+    SendMessageW(monitor, WM_TIMER, TIMER_ROTATE, 0);
+    assert(!GetUpdateRect(monitor, nullptr, FALSE));
+    assert(MoveWindow(taskbar, info.rcMonitor.left, info.rcMonitor.bottom - 48,
+                      info.rcMonitor.right - info.rcMonitor.left, 48, FALSE));
+    TickTaskbarPlacement(monitor);
+    assert(GetUpdateRect(monitor, nullptr, FALSE));
+    assert(ValidateRect(monitor, nullptr));
+    SendMessageW(monitor, WM_TIMER, TIMER_ROTATE, 0);
+    assert(GetUpdateRect(monitor, nullptr, FALSE));
     g_config.hotkeysEnabled = true;
     SendMessageW(monitor, WM_HOTKEY, HOTKEY_TOGGLE_OVERLAY, MAKELPARAM(MOD_CONTROL | MOD_ALT, 'M'));
     TickTaskbarPlacement(monitor);
@@ -209,14 +223,17 @@ int main() {
     };
     auto apps = addChild(L"MSTaskSwWClass", 0, 220);
     auto tray = addChild(L"TrayNotifyWnd", 600, 120);
+    // A changed gap must reach the window even without the periodic placement timer.
     auto waitForGap = [&](int gap) {
         const auto start = GetTickCount64();
         while (g_availableLength != gap) {
             MSG message;
-            while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
-            TickTaskbarPlacement(monitor);
+            while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+                if (message.hwnd == monitor && message.message == WM_TASKBAR_SYNC) TickTaskbarPlacement(monitor);
+                else DispatchMessageW(&message);
+            }
             assert(GetTickCount64() - start < 5000);
-            MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+            if (g_availableLength != gap) MsgWaitForMultipleObjects(0, NULL, FALSE, 100, QS_ALLINPUT);
         }
     };
     waitForGap(364);
@@ -265,6 +282,15 @@ int main() {
         560, 0, 80, 40, taskbar, NULL, instance, NULL);
     assert(horizontalApps && horizontalTray);
     waitForGap(44);
+    assert(GetWindowRect(monitor, &bounds) && bounds.left == screen.left + 508 && bounds.right == screen.left + 552);
+    // Let the layout snapshot expire while auto-hidden. The first frame back must still fit the gap.
+    assert(MoveWindow(taskbar, screen.left, screen.top - 38, 640, 40, FALSE));
+    TickTaskbarPlacement(monitor);
+    Sleep(2100);
+    TickTaskbarPlacement(monitor);
+    assert(g_availableLength == 44);
+    assert(MoveWindow(taskbar, screen.left, screen.top, 640, 40, FALSE));
+    TickTaskbarPlacement(monitor);
     assert(GetWindowRect(monitor, &bounds) && bounds.left == screen.left + 508 && bounds.right == screen.left + 552);
     assert(MoveWindow(horizontalApps, 0, 0, 400, 40, TRUE));
     waitForGap(144);

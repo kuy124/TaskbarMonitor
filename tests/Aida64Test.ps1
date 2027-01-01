@@ -90,7 +90,37 @@ try {
     $values = [object[]]@($xml, [double]-1, [double]-1)
     $extra.GetMethod('ParseAida', $flags).Invoke($null, $values) | Out-Null
     if ($values[1] -ne 61.5 -or $values[2] -ne 53) { throw 'AIDA64 shared-memory default labels' }
+    # Direct package and core readings outrank every external provider.
+    $values = [object[]]@([double]62, [double]45, [int]5, [int]2)
+    $extra.GetMethod('Read', $flags).Invoke($null, $values) | Out-Null
+    $telemetry = $assembly.GetType('TaskbarMonitor.Sensors.NitroSenseTelemetry')
+    if ($telemetry.GetField('started', $flags).GetValue($null) -or
+        $extra.GetField('nextProbe', $flags).GetValue($null) -ne [DateTime]::MinValue) {
+        throw 'Redundant external probe with direct CPU and GPU readings'
+    }
+    $portFor = $telemetry.GetMethod('ResolvePort', $flags)
+    if ($portFor.Invoke($null, @('LENOVO', 0)) -ne 0 -or
+        $portFor.Invoke($null, @('Acer Incorporated', 0)) -ne 15150 -or
+        $portFor.Invoke($null, @('LENOVO', 15150)) -ne 15150 -or
+        $portFor.Invoke($null, @('LENOVO', 90000)) -ne 0 -or
+        $portFor.Invoke($null, @('', 0)) -ne 15150) { throw 'NitroSense port selection' }
     [TaskbarMonitor.Sensors.Bootstrap]::SelfCheck('') | Out-Null
+    [void][TaskbarMonitor.Sensors.Bootstrap]::Status('')
+    $process = [Diagnostics.Process]::GetCurrentProcess()
+    $before = $process.HandleCount
+    for ($i = 0; $i -lt 128; ++$i) { [void][TaskbarMonitor.Sensors.Bootstrap]::Status('') }
+    $process.Refresh()
+    if ($process.HandleCount -gt $before + 16) { throw 'Sensor status checks retained Windows handles' }
+    # On a machine with the Level Zero runtime, closing the bridge must release our loader reference.
+    $engine = $assembly.GetType('TaskbarMonitor.Sensors.HardwareEngine')
+    $wasLoaded = $process.Modules.ModuleName -contains 'ze_loader.dll'
+    $values = [object[]]@([double]-1, [int]0)
+    try { $engine.GetMethod('SysmanGpu', $flags).Invoke($null, $values) | Out-Null }
+    finally { [void][TaskbarMonitor.Sensors.Bootstrap]::Close('') }
+    $process.Refresh()
+    if (!$wasLoaded -and $process.Modules.ModuleName -contains 'ze_loader.dll') {
+        throw 'Sensor shutdown retained the Level Zero loader'
+    }
     Write-Host 'AIDA64 Registry, WMI record, fallback priority, and bridge checks passed'
 } finally {
     $key.Dispose()
