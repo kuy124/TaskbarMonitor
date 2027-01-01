@@ -1,14 +1,74 @@
 #include "Config.h"
+#include <string_view>
+#include <tuple>
 
 MonitorConfig g_config;
 int g_curWidth = 430;
 int g_monitorHeight = 36;
+int g_autoProfile = -1, g_effectiveRate = 0, g_lastPage = 8;
+bool g_fullscreenHidden = false;
+
+bool Automation::Valid() const {
+    if (adaptive>1 || hideFullscreen>1 || minimizeToTray>1 || idleSeconds<5 || idleSeconds>3600 || toggle==cycle) return false;
+    for (auto ms : {gameMs,idleMs,batteryMs}) if (ms<100 || ms>10000) return false;
+    for (auto p : profiles) if (p < -1 || p >= 3) return false;
+    for (auto& apps : appNames) if (apps[_countof(apps)-1] || wcspbrk(apps,L"/\\:*?\"<>|\r\n")) return false;
+    for (auto code : {toggle,cycle}) {
+        unsigned key = LOBYTE(code), mod=HIBYTE(code);
+        if (code > 0xffff || !(mod&(HOTKEYF_CONTROL|HOTKEYF_ALT)) || mod > 7 ||
+            !((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') || (key >= VK_F1 && key <= VK_F11))) return false;
+    }
+    return true;
+}
+
+bool Automation::operator==(const Automation& b) const {
+    for (int i=0;i<3;++i) if (wcscmp(appNames[i],b.appNames[i])) return false;
+    return std::tie(adaptive,hideFullscreen,minimizeToTray,gameMs,idleMs,batteryMs,idleSeconds,profiles,toggle,cycle) ==
+           std::tie(b.adaptive,b.hideFullscreen,b.minimizeToTray,b.gameMs,b.idleMs,b.batteryMs,b.idleSeconds,b.profiles,b.toggle,b.cycle);
+}
+
+int Automation::Profile(const wchar_t* app,bool gaming,bool fullscreen,int ac) const {
+    if (app && *app) for (int i=0;i<3;++i) {
+        std::wstring_view list(appNames[i]);
+        while (!list.empty()) {
+            size_t sep=list.find(L';');
+            auto name=list.substr(0,sep);
+            while (!name.empty() && name.front()==L' ') name.remove_prefix(1);
+            while (!name.empty() && name.back()==L' ') name.remove_suffix(1);
+            if (name.size()==wcslen(app) && !_wcsnicmp(name.data(),app,name.size())) return i;
+            if (sep==list.npos) break;
+            list.remove_prefix(sep+1);
+        }
+    }
+    if (gaming && profiles[0]>=0) return profiles[0];
+    if (fullscreen && profiles[3]>=0) return profiles[3];
+    if (ac==0 && profiles[2]>=0) return profiles[2];
+    if (ac==1 && profiles[1]>=0) return profiles[1];
+    return profiles[4];
+}
+
+MonitorConfig MonitoringConfig() {
+    auto c = g_config;
+    if (g_autoProfile >= 0) ApplyProfileToConfig(c,g_autoProfile);
+    if (g_effectiveRate) c.refreshRateMs = g_effectiveRate;
+    return c;
+}
 
 #define CONFIG_KEY CONFIG_REGISTRY_KEY
 #define RUN_KEY    L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define APPROVED_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
 #define APP_NAME   L"TaskbarMonitor"
 static constexpr wchar_t TemperatureModeValue[] = L"TemperatureMode";
+
+void RememberPage(int page) {
+    if (page == g_lastPage) return;
+    g_lastPage = page;
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,CONFIG_KEY,0,nullptr,0,KEY_SET_VALUE,nullptr,&key,nullptr)==ERROR_SUCCESS) {
+        RegSetValueExW(key,L"SettingsPage",0,REG_DWORD,(const BYTE*)&page,sizeof(page));
+        RegCloseKey(key);
+    }
+}
 
 static bool GetCurrentExecutablePath(wchar_t* outPath, DWORD pathCount) {
     DWORD length = GetModuleFileNameW(NULL, outPath, pathCount);
@@ -279,6 +339,9 @@ void LoadConfig() {
         readBinary(L"SelectionV1", g_config.selection);
         g_config.selection &= Series::all;
         readBinary(L"AppearanceV1", g_config.appearance);
+        ReadDword(L"SettingsPage",g_lastPage);
+        if (readBinary(L"AutomationV1",g_config.automation) && !g_config.automation.Valid()) g_config.automation = {};
+        if (readBinary(L"VisualOptionsV1", g_config.visuals) && !g_config.visuals.Valid()) g_config.visuals = {};
         auto& a = g_config.appearance;
         if (a.mode < Classic || a.mode > Rotating) a.mode = Classic;
         if (a.rotationSec < 1 || a.rotationSec > 300) a.rotationSec = 5;
@@ -377,7 +440,7 @@ void SaveTemperatureChoice(bool useSensors, HWND owner) {
                     L"TaskbarMonitor", MB_OK | MB_ICONWARNING);
 }
 
-bool SaveConfig(HWND owner) {
+bool SaveConfig(HWND owner, const wchar_t* customThemes) {
     HKEY hKey = NULL;
     LONG error = RegCreateKeyExW(HKEY_CURRENT_USER, CONFIG_KEY, 0, NULL, 0, KEY_WRITE, NULL, &hKey, NULL);
     if (error == ERROR_SUCCESS) {
@@ -405,6 +468,8 @@ bool SaveConfig(HWND owner) {
         WriteValue(L"ProfilesV3", REG_BINARY, (const BYTE*)&g_config.profiles, sizeof(g_config.profiles));
         WriteValue(L"SelectionV1", REG_BINARY, (const BYTE*)&g_config.selection, sizeof(g_config.selection));
         WriteValue(L"AppearanceV1", REG_BINARY, (const BYTE*)&g_config.appearance, sizeof(g_config.appearance));
+        WriteValue(L"AutomationV1",REG_BINARY,(const BYTE*)&g_config.automation,sizeof(g_config.automation));
+        WriteValue(L"VisualOptionsV1", REG_BINARY, (const BYTE*)&g_config.visuals, sizeof(g_config.visuals));
         WriteValue(L"AlertRulesV1", REG_BINARY, (const BYTE*)&g_config.rules, sizeof(g_config.rules));
         WriteDword(L"HistoryMinutes", g_config.historyMinutes);
         WriteValue(L"ProfileAlertsV1", REG_BINARY, (const BYTE*)&g_config.profileAlerts, sizeof(g_config.profileAlerts));
@@ -453,6 +518,8 @@ bool SaveConfig(HWND owner) {
 
         WriteValue(L"TargetDrive", REG_SZ, (const BYTE*)g_config.targetDrive, (DWORD)((wcslen(g_config.targetDrive) + 1) * sizeof(wchar_t)));
         WriteValue(L"FontFamily", REG_SZ, (const BYTE*)g_config.fontFamily, (DWORD)((wcslen(g_config.fontFamily) + 1) * sizeof(wchar_t)));
+        if (customThemes && error == ERROR_SUCCESS)
+            WriteValue(L"CustomThemesV1", REG_SZ, (const BYTE*)customThemes, DWORD((wcslen(customThemes)+1)*sizeof(wchar_t)));
 
         LONG result = RegCloseKey(hKey);
         if (error == ERROR_SUCCESS) error = result;

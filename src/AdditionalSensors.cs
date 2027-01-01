@@ -248,11 +248,19 @@ namespace TaskbarMonitor.Sensors
         private static int cachedCpuSource, cachedGpuSource;
         internal static void Read(ref double cpu, ref double gpu, ref int cpuSource, ref int gpuSource)
         {
+            // NitroSense ranks highest among the external providers for both readings.
+            if (!SensorSource.Better(NitroSenseTelemetry.SourceId, cpuSource, true) &&
+                !SensorSource.Better(NitroSenseTelemetry.SourceId, gpuSource, false)) return;
             if (DateTime.UtcNow >= nextProbe)
             {
                 cachedCpu = cachedGpu = -1; cachedCpuSource = cachedGpuSource = 0;
+                NitroSenseTelemetry.Apply(ref cachedCpu, ref cachedGpu, ref cachedCpuSource, ref cachedGpuSource);
+                int directCpu = cpuSource, directGpu = gpuSource;
+                Func<int, bool> needed = id =>
+                    (SensorSource.Better(id, directCpu, true) && SensorSource.Better(id, cachedCpuSource, true)) ||
+                    (SensorSource.Better(id, directGpu, false) && SensorSource.Better(id, cachedGpuSource, false));
                 double externalCpu = -1, externalGpu = -1;
-                IgnoreUnavailable(delegate { Hwinfo(ref externalCpu, ref externalGpu); });
+                if (needed(9)) IgnoreUnavailable(delegate { Hwinfo(ref externalCpu, ref externalGpu); });
                 Prefer(externalCpu, 9, true, ref cachedCpu, ref cachedCpuSource);
                 Prefer(externalGpu, 9, false, ref cachedGpu, ref cachedGpuSource);
                 if (SensorSource.Better(13, cachedCpuSource, true) && SensorSource.Better(13, cpuSource, true))
@@ -263,7 +271,7 @@ namespace TaskbarMonitor.Sensors
                     delegate { AidaWmi(ref externalCpu, ref externalGpu); }
                 })
                 {
-                    if (!SensorSource.Better(7, cachedCpuSource, true) && !SensorSource.Better(7, cachedGpuSource, false)) break;
+                    if (!needed(7)) break;
                     externalCpu = externalGpu = -1;
                     IgnoreUnavailable(read);
                     Prefer(externalCpu, 7, true, ref cachedCpu, ref cachedCpuSource);
@@ -271,12 +279,12 @@ namespace TaskbarMonitor.Sensors
                 }
                 foreach (string provider in new[] { "LibreHardwareMonitor", "OpenHardwareMonitor" })
                 {
+                    if (!needed(8)) break;
                     externalCpu = externalGpu = -1;
                     IgnoreUnavailable(delegate { Wmi(provider, ref externalCpu, ref externalGpu); });
                     Prefer(externalCpu, 8, true, ref cachedCpu, ref cachedCpuSource);
                     Prefer(externalGpu, 8, false, ref cachedGpu, ref cachedGpuSource);
                 }
-                NitroSenseTelemetry.Apply(ref cachedCpu, ref cachedGpu, ref cachedCpuSource, ref cachedGpuSource);
                 nextProbe = DateTime.UtcNow.AddSeconds(5);
             }
             Prefer(cachedCpu, cachedCpuSource, true, ref cpu, ref cpuSource);
@@ -339,7 +347,8 @@ namespace TaskbarMonitor.Sensors
         private const string CertificateThumbprint = "6AA3870C7561C7C4305B1E8F068F581A6A2B9E3B";
         private const int DefaultPort = 15150;
         private static readonly object Sync = new object();
-        private static int started, stop, failures;
+        private static int started, failures;
+        private static readonly ManualResetEventSlim stop = new ManualResetEventSlim();
         private static Thread worker;
         private static ClientWebSocket currentSocket;
         private static double cachedCpu = -1, cachedGpu = -1;
@@ -350,7 +359,7 @@ namespace TaskbarMonitor.Sensors
         internal static void Apply(ref double cpu, ref double gpu, ref int cpuSource, ref int gpuSource)
         {
             EnsureStarted();
-            if (Interlocked.CompareExchange(ref stop, 0, 0) != 0) return;
+            if (stop.IsSet) return;
             double detectedCpu, detectedGpu;
             DateTime updated;
             lock (Sync)
@@ -368,7 +377,7 @@ namespace TaskbarMonitor.Sensors
 
         internal static void Stop()
         {
-            Interlocked.Exchange(ref stop, 1);
+            stop.Set();
             ClientWebSocket socket = currentSocket;
             if (socket != null) { try { socket.Abort(); } catch (Exception) { } }
             Thread thread = worker;
@@ -387,9 +396,11 @@ namespace TaskbarMonitor.Sensors
         {
             try
             {
-                if (Interlocked.CompareExchange(ref started, 1, 0) != 0) return;
-                Interlocked.Exchange(ref stop, 0);
-                Thread thread = new Thread(Loop);
+                if (Volatile.Read(ref started) != 0) return;
+                int port = ReadPort();
+                if (port == 0 || Interlocked.CompareExchange(ref started, 1, 0) != 0) return;
+                stop.Reset();
+                Thread thread = new Thread(() => Loop(port));
                 thread.IsBackground = true;
                 thread.Name = "TaskbarMonitor.NitroSenseTelemetry";
                 worker = thread;
@@ -401,25 +412,24 @@ namespace TaskbarMonitor.Sensors
             }
         }
 
-        private static void Loop()
+        private static void Loop(int port)
         {
-            while (Interlocked.CompareExchange(ref stop, 0, 0) == 0)
+            while (port != 0 && !stop.IsSet)
             {
-                try { Listen(); }
+                try { Listen(port); }
                 catch (Exception error) { lock (Sync) { lastError = error.ToString(); } }
-                if (Interlocked.CompareExchange(ref stop, 0, 0) != 0) break;
+                if (stop.IsSet) break;
                 int attempt = Interlocked.Increment(ref failures);
                 int backoff = Math.Min(30000, 1000 * (1 << Math.Min(Math.Max(attempt - 1, 0), 5)));
-                for (int elapsed = 0; elapsed < backoff && Interlocked.CompareExchange(ref stop, 0, 0) == 0; elapsed += 250)
-                    Thread.Sleep(250);
+                if (stop.Wait(backoff)) break;
+                port = ReadPort();
             }
             lock (Sync) { cachedCpu = cachedGpu = -1; lastUpdate = DateTime.MinValue; }
             Interlocked.Exchange(ref started, 0);
         }
 
-        private static void Listen()
+        private static void Listen(int port)
         {
-            int port = ReadPort();
             Uri uri = new Uri("wss://[::1]:" + port.ToString(CultureInfo.InvariantCulture) + "/mqtt", UriKind.Absolute);
             ClientWebSocket socket = new ClientWebSocket();
             currentSocket = socket;
@@ -452,7 +462,7 @@ namespace TaskbarMonitor.Sensors
                     ServicePointManager.SecurityProtocol = previousProtocol;
                 }
                 Interlocked.Exchange(ref failures, 0);
-                while (Interlocked.CompareExchange(ref stop, 0, 0) == 0)
+                while (!stop.IsSet)
                 {
                     MqttFrame frame = ReadFrame(socket, CancellationToken.None);
                     if (frame.Type == 12)
@@ -472,19 +482,22 @@ namespace TaskbarMonitor.Sensors
             }
         }
 
+        private static int ResolvePort(string manufacturer, int configured)
+        {
+            if (configured >= 1024 && configured <= 65535) return configured;
+            return String.IsNullOrWhiteSpace(manufacturer) || manufacturer.IndexOf("Acer", StringComparison.OrdinalIgnoreCase) >= 0
+                ? DefaultPort : 0;
+        }
+
         private static int ReadPort()
         {
-            try
-            {
-                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\TaskbarMonitor"))
-                {
-                    object value = key == null ? null : key.GetValue("NitroSenseMqttPort");
-                    int port = Convert.ToInt32(value, CultureInfo.InvariantCulture);
-                    if (port >= 1024 && port <= 65535) return port;
-                }
-            }
+            string manufacturer = null;
+            int port = 0;
+            try { manufacturer = Registry.GetValue(@"HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS", "SystemManufacturer", null) as string; }
             catch (Exception) { }
-            return DefaultPort;
+            try { port = Convert.ToInt32(Registry.GetValue(@"HKEY_CURRENT_USER\Software\TaskbarMonitor", "NitroSenseMqttPort", null), CultureInfo.InvariantCulture); }
+            catch (Exception) { }
+            return ResolvePort(manufacturer, port);
         }
 
         private static bool ValidateCertificate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors)

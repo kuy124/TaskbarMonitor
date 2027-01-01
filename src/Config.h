@@ -1,6 +1,7 @@
 #pragma once
 #include "Common.h"
 #include <array>
+#include <string>
 
 #define CONFIG_REGISTRY_KEY L"Software\\TaskbarMonitor"
 
@@ -74,6 +75,40 @@ struct Appearance {
     int mode = Classic, rotationSec = 5;
     DWORD fahrenheit = 0, tooltips = 1;
 };
+
+struct ColorScale {
+    COLORREF label = CLR_INVALID;
+    DWORD enabled = 0;
+    std::array<int,3> limits{50,75,90};
+    std::array<COLORREF,4> colors{RGB(56,180,102),RGB(240,198,45),RGB(241,134,46),RGB(226,66,63)};
+    COLORREF At(double value) const {
+        return colors[(value >= limits[0]) + (value >= limits[1]) + (value >= limits[2])];
+    }
+    bool Valid() const {
+        if ((label != CLR_INVALID && label > 0xffffff) || enabled > 1 || limits[0] < 0 ||
+            limits[0] >= limits[1] || limits[1] >= limits[2]) return false;
+        for (auto color : colors) if (color > 0xffffff) return false;
+        return true;
+    }
+    bool operator==(const ColorScale& b) const {
+        return label == b.label && enabled == b.enabled && limits == b.limits && colors == b.colors;
+    }
+};
+
+// Keep AppearanceV1 readable by older versions.
+struct VisualOptions {
+    DWORD favorites = 0, pinned = 0, opacity = 100, radius = 0, gradient = 0;
+    std::array<ColorScale,Series::Count> scale{};
+    bool Valid() const {
+        if ((favorites | pinned) > Series::all || opacity > 100 || radius > 24 || gradient > 1) return false;
+        for (const auto& s : scale) if (!s.Valid()) return false;
+        return true;
+    }
+    bool operator==(const VisualOptions& b) const {
+        return favorites == b.favorites && pinned == b.pinned && opacity == b.opacity && radius == b.radius &&
+               gradient == b.gradient && scale == b.scale;
+    }
+};
 using ReadingOrder = std::array<DWORD, Series::Count>;
 inline constexpr ReadingOrder defaultOrder{Series::Upload, Series::Download, Series::Cpu, Series::Gpu,
     Series::CpuTemp, Series::GpuTemp, Series::Ram, Series::Used, Series::DiskActivity, Series::FreeSpace,
@@ -115,6 +150,20 @@ inline constexpr ThemePreset themePresets[] = {
     {L"Green Terminal",    RGB(28,108,52),   RGB(92,204,120),  RGB(132,255,156), RGB(168,255,120), RGB(72,224,180),  RGB(8,20,12),   RGB(74,246,112)},
 };
 
+struct Automation {
+    DWORD adaptive = 0, hideFullscreen = 0, minimizeToTray = 0;
+    int gameMs = 500, idleMs = 5000, batteryMs = 10000, idleSeconds = 120;
+    std::array<int,5> profiles{-1,-1,-1,-1,-1}; // Gaming, plugged in, battery, fullscreen, desktop.
+    wchar_t appNames[3][128]{};
+    DWORD toggle = MAKEWORD('M',HOTKEYF_CONTROL|HOTKEYF_ALT), cycle = MAKEWORD('P',HOTKEYF_CONTROL|HOTKEYF_ALT);
+    bool Valid() const;
+    bool operator==(const Automation& other) const;
+    int Profile(const wchar_t* app,bool gaming,bool fullscreen,int ac) const;
+    int Rate(int normal,bool gaming,bool idle,bool battery) const {
+        return !adaptive ? normal : battery ? batteryMs : idle ? idleMs : gaming ? gameMs : normal;
+    }
+};
+
 struct MonitorConfig {
     // Metric Visibility
     bool showNet;
@@ -139,6 +188,8 @@ struct MonitorConfig {
     int alertCooldownSec = 60;
     Alert::Rules rules;
     Appearance appearance;
+    VisualOptions visuals;
+    Automation automation;
     int historyMinutes = 1;
     DWORD selection = Series::base;
     bool Shown(int id) const {
@@ -208,6 +259,10 @@ struct AutostartInfo {
 extern MonitorConfig g_config;
 extern int g_curWidth;
 extern int g_monitorHeight;
+extern int g_autoProfile, g_effectiveRate, g_lastPage;
+extern bool g_fullscreenHidden;
+MonitorConfig MonitoringConfig();
+void RememberPage(int page);
 
 inline bool ApplyProfileToConfig(MonitorConfig& config, int index) {
     if (index < 0 || index >= int(config.profiles.size()) || !config.profiles[index].Valid()) return false;
@@ -244,7 +299,7 @@ inline int FindThemePreset(const MonitorConfig& config) {
 void SetDefaults(MonitorConfig& config = g_config);
 void LoadConfig();
 void SaveTemperatureChoice(bool useSensors, HWND owner);
-bool SaveConfig(HWND owner = NULL);
+bool SaveConfig(HWND owner = NULL, const wchar_t* customThemes = nullptr);
 
 bool IsAutostartEnabled();
 AutostartInfo QueryAutostartStatus();

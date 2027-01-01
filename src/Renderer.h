@@ -10,4 +10,4 @@ int ReadingAt(POINT point);
 struct MonitorConfig;
 struct OverlaySize { int width, height, rows; };
 int PreviewRows(HWND monitor, const MonitorConfig& config);
-OverlaySize RenderPreview(HWND monitor, HDC dc, RECT bounds, const MonitorConfig& config, int onlyReading = -1);
+OverlaySize RenderPreview(HWND monitor, HDC dc, RECT bounds, const MonitorConfig& config, int onlyReading = -1, bool live = false);

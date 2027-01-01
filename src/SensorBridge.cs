@@ -46,8 +46,11 @@ namespace TaskbarMonitor.Sensors
 
         internal static int Status()
         {
-            bool admin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
-            return HardwareEngine.CpuDriverStatus() | (admin ? 2 : 0) | (HardwareEngine.DriverGpuSupported ? 8 : 0);
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+            {
+                bool admin = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+                return HardwareEngine.CpuDriverStatus() | (admin ? 2 : 0) | (HardwareEngine.DriverGpuSupported ? 8 : 0);
+            }
         }
 
         internal static void Close()

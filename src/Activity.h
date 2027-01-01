@@ -26,6 +26,8 @@ struct ActivityHistory {
         double cpuClockGHz, memTotalGB, memCommitGB, vramTotal;
         bool batteryCharging;
         int batterySeconds;
+        SYSTEMTIME localTime{};
+        int interval = 1000;
     };
     std::deque<Sample> samples;
     std::array<ReadingStats,Series::Count> session{};
@@ -53,7 +55,8 @@ struct ActivityHistory {
     }
 
     unsigned Record(ULONGLONG now, const SystemMetrics& m, const MonitorConfig& c) {
-        while (!samples.empty() && now - samples.front().time > 3600000) samples.pop_front();
+        const ULONGLONG duration = ULONGLONG(c.historyMinutes) * 60000;
+        while (!samples.empty() && now - samples.front().time > duration) samples.pop_front();
         if (!samples.empty() && samples.back().time == now) return 0;
         const bool gap = samples.empty() || now - samples.back().time > ULONGLONG(2 * c.refreshRateMs + 3000);
         if (drive != c.targetDrive[0]) {
@@ -68,7 +71,9 @@ struct ActivityHistory {
             adapter = c.netAdapter;
         }
         Sample s{now, ReadingSnapshot(m,now), {m.cpuTempEstimated, m.gpuTempEstimated}, m.cpuClockGHz, m.memTotalGB, m.memCommitGB,
-            m.hardware.vramTotal, m.batteryCharging, m.batterySeconds};
+             m.hardware.vramTotal, m.batteryCharging, m.batterySeconds};
+        GetLocalTime(&s.localTime);
+        s.interval = c.refreshRateMs;
         DWORD enabled = 0;
         for (int id = 0; id < Series::Count; ++id) if (c.Shown(id)) enabled |= Series::bit(id);
         for (int i = 0; i < Alert::Count; ++i) if (c.Watches(i) && (!Series::Temperature(Alert::series[i]) || c.useLibreHardware))
@@ -148,7 +153,11 @@ unsigned GetActiveAlertMask();
 std::wstring ReadingDetails(int id);
 std::array<double, 12> RecentValues(int id);
 void ResetSessionStats();
-void DrawReadingChart(HDC dc, RECT area, const ui::Style& style, int id);
+void DrawReadingChart(HDC dc, RECT area, const ui::Style& style, int id, int compare = -1);
+void SetChartsPaused(bool paused);
+bool ChartsPaused();
+int DashboardHit(POINT point, double& fraction);
+std::wstring ChartPoint(int id,int compare,double fraction);
 void DrawReadingSummary(HDC dc, RECT area, const ui::Style& style, int id);
 void PreviewHistoryRange(int minutes);
 void MuteNotifications(int option);

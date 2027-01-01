@@ -1,7 +1,8 @@
 param(
     [string]$Executable,
     [int]$AppProcessId,
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [switch]$Manual
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,6 +80,7 @@ function Install-Update([string]$Replacement, [string]$Executable, [string]$Back
 }
 
 function Test-UpdatesEnabled {
+    if ($Manual) { return $true }
     $settings = Get-ItemProperty -LiteralPath 'HKCU:\Software\TaskbarMonitor' -ErrorAction SilentlyContinue
     return $null -eq $settings -or $null -eq $settings.AutoUpdate -or $settings.AutoUpdate -ne 0
 }
@@ -226,7 +228,13 @@ try {
     # Public releases API: no GitHub token, credentials, or private repository access.
     $release = Invoke-RestMethod 'https://api.github.com/repos/kuy124/TaskbarMonitor/releases/latest' -Headers @{'User-Agent'='TaskbarMonitor-Updater'; 'Accept'='application/vnd.github+json'} -TimeoutSec 30
     $version = ConvertTo-ReleaseVersion $release.tag_name
-    if ($version -le $current) { return }
+    if ($version -le $current) {
+        if ($Manual) {
+            Add-Type -AssemblyName System.Windows.Forms
+            [Windows.Forms.MessageBox]::Show("You're up to date. Installed version: $($current.ToString(3)).", 'TaskbarMonitor update') | Out-Null
+        }
+        return
+    }
     $asset = Get-UpdateAsset $release
     if (!(Test-UpdatesEnabled) -or $app.HasExited) { return }
     Initialize-UpdateWindow
@@ -275,6 +283,9 @@ try {
     # Offline, API rate limits, and unwritable folders must not disrupt the monitor.
     if ($accepted) {
         [Windows.Forms.MessageBox]::Show("Update could not be installed: $failure`n`nYou can download the release manually from GitHub.", 'TaskbarMonitor update', 'OK', 'Warning') | Out-Null
+    } elseif ($Manual) {
+        Add-Type -AssemblyName System.Windows.Forms
+        [Windows.Forms.MessageBox]::Show('Could not check for updates. Check your connection or open Releases on GitHub.', 'TaskbarMonitor update', 'OK', 'Warning') | Out-Null
     }
 } finally {
     if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }

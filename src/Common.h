@@ -67,6 +67,7 @@
 #define HOTKEY_TOGGLE_OVERLAY 1
 #define HOTKEY_CYCLE_PROFILE  2
 #define WM_APPLY_HOTKEYS     (WM_APP + 7)
+#define WM_APPLY_MONITORING  (WM_APP + 8)
 
 // GUI Settings Control IDs
 #define IDC_TABCONTROL       1000

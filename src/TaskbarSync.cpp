@@ -2,6 +2,7 @@
 #include "Config.h"
 #include "SettingsWindow.h"
 #include <uiautomation.h>
+#include <wrl/client.h>
 #include <atomic>
 #include <vector>
 
@@ -36,35 +37,34 @@ static TaskbarLayoutSnapshot g_layout;
 static HANDLE g_scanThread = NULL;
 static HANDLE g_scanEvent = NULL;
 static std::atomic<bool> g_scanStop{false};
+static std::atomic<bool> g_scanPaused{false};
 
 // Worker-thread-only UI Automation state.
 static IUIAutomation* g_uia = NULL;
 static IUIAutomationElement* g_uiaRoot = NULL;
 static HWND g_uiaHost = NULL;
 
-static void RequestTaskbarSync() {
-    // Explorer emits events during UIA queries and sibling reordering. Posting
-    // a sync for each batch can starve WM_TIMER/WM_PAINT indefinitely.
-    // The placement timer consumes this flag, at most once per tick.
-    g_syncPending = true;
-}
-
 static void RequestScan() {
     if (g_scanEvent) SetEvent(g_scanEvent);
 }
 
-static void SetPlacementTimer(HWND hWnd, int intervalMs) {
-    if (g_placementTimerMs != (UINT)intervalMs) {
-        SetTimer(hWnd, TIMER_PLACEMENT, intervalMs, NULL);
-        g_placementTimerMs = (UINT)intervalMs;
-    }
+static void SetPlacementTimer(HWND hWnd, UINT intervalMs) {
+    if (g_placementTimerMs != intervalMs && SetTimer(hWnd, TIMER_PLACEMENT, intervalMs, NULL))
+        g_placementTimerMs = intervalMs;
+}
+
+static void RequestTaskbarSync() {
+    // Out-of-context hooks run on the UI thread. Coalesce Explorer's event bursts
+    // without restarting the timer for every event and starving paint messages.
+    g_syncPending = true;
+    if (HWND window = g_hMainWnd.load()) SetPlacementTimer(window, 100);
 }
 
 static PlacementRect Bounds(const RECT& r) {
     return {r.left, r.top, r.right, r.bottom};
 }
 
-static bool TaskbarGeometry(HWND taskbar, TaskbarLayoutSnapshot& layout, bool* open = nullptr) {
+static bool TaskbarGeometry(HWND taskbar, TaskbarLayoutSnapshot& layout, bool* open = nullptr, bool* collapsed = nullptr) {
     RECT window, client;
     MONITORINFO monitor = {sizeof(monitor)};
     if (!GetWindowRect(taskbar, &window) || !GetClientRect(taskbar, &client) ||
@@ -73,6 +73,11 @@ static bool TaskbarGeometry(HWND taskbar, TaskbarLayoutSnapshot& layout, bool* o
     layout.height = client.bottom;
     layout.edge = DetectTaskbarEdge(Bounds(window), Bounds(monitor.rcMonitor));
     if (open) *open = IsTaskbarFullyOpen(Bounds(window), Bounds(monitor.rcMonitor), layout.edge);
+    if (collapsed) {
+        RECT visible{};
+        *collapsed = !IntersectRect(&visible, &window, &monitor.rcMonitor) ||
+                     std::min(visible.right - visible.left, visible.bottom - visible.top) <= 2;
+    }
     return layout.width > 0 && layout.height > 0 &&
            IsSideTaskbar(layout.edge) == (layout.height > layout.width);
 }
@@ -101,45 +106,43 @@ static bool AddAutomationButtons(HWND taskbar, HWND host, TaskbarLayoutSnapshot&
     VARIANT value = {};
     value.vt = VT_I4;
     value.lVal = UIA_ButtonControlTypeId;
-    IUIAutomationCondition* condition = NULL;
-    IUIAutomationElementArray* buttons = NULL;
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IUIAutomationCondition> condition;
+    ComPtr<IUIAutomationElementArray> buttons;
     if (FAILED(g_uia->CreatePropertyCondition(UIA_ControlTypePropertyId, value, &condition)))
         return false;
-    HRESULT hr = g_uiaRoot->FindAll(TreeScope_Descendants, condition, &buttons);
-    condition->Release();
-    if (FAILED(hr) || !buttons) return false;
+    // Fetch properties with the search to avoid three calls into Explorer per button.
+    ComPtr<IUIAutomationCacheRequest> cache;
+    const bool cached = SUCCEEDED(g_uia->CreateCacheRequest(&cache)) && cache &&
+        SUCCEEDED(cache->AddProperty(UIA_IsOffscreenPropertyId)) &&
+        SUCCEEDED(cache->AddProperty(UIA_BoundingRectanglePropertyId)) &&
+        SUCCEEDED(cache->AddProperty(UIA_ClassNamePropertyId)) &&
+        SUCCEEDED(cache->put_AutomationElementMode(AutomationElementMode_None)) &&
+        SUCCEEDED(g_uiaRoot->FindAllBuildCache(TreeScope_Descendants, condition.Get(), cache.Get(), &buttons)) && buttons;
+    if (!cached && (FAILED(g_uiaRoot->FindAll(TreeScope_Descendants, condition.Get(), &buttons)) || !buttons)) return false;
     int count = 0;
-    hr = buttons->get_Length(&count);
-    if (SUCCEEDED(hr) && count == 0) hr = E_FAIL;
+    if (FAILED(buttons->get_Length(&count))) return false;
     int visibleCount = 0;
-    for (int i = 0; SUCCEEDED(hr) && i < count; ++i) {
-        IUIAutomationElement* button = NULL;
-        hr = buttons->GetElement(i, &button);
-        if (FAILED(hr) || !button) break;
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IUIAutomationElement> button;
+        if (FAILED(buttons->GetElement(i, &button)) || !button) return false;
         BOOL offscreen = TRUE;
+        if (FAILED(cached ? button->get_CachedIsOffscreen(&offscreen) : button->get_CurrentIsOffscreen(&offscreen))) return false;
+        if (offscreen) continue;
         RECT rect = {};
+        if (FAILED(cached ? button->get_CachedBoundingRectangle(&rect) : button->get_CurrentBoundingRectangle(&rect))) return false;
+        auto span = ClientSpan(taskbar, rect, layout);
+        if (!span) continue;
         BSTR className = NULL;
-        HRESULT visibleHr = button->get_CurrentIsOffscreen(&offscreen);
-        HRESULT rectHr = button->get_CurrentBoundingRectangle(&rect);
-        HRESULT classHr = button->get_CurrentClassName(&className);
-        button->Release();
-        if (FAILED(visibleHr) || FAILED(rectHr) || FAILED(classHr)) {
-            if (className) SysFreeString(className);
-            hr = E_FAIL;
-            break;
-        }
-        if (!offscreen) {
-            if (auto span = ClientSpan(taskbar, rect, layout)) {
-                if (className && wcsncmp(className, L"SystemTray.", 11) == 0)
-                    layout.trayStart = std::min(layout.trayStart, span->start);
-                layout.spans.push_back(*span);
-                ++visibleCount;
-            }
-        }
-        if (className) SysFreeString(className);
+        HRESULT hr = cached ? button->get_CachedClassName(&className) : button->get_CurrentClassName(&className);
+        if (SUCCEEDED(hr) && className && wcsncmp(className, L"SystemTray.", 11) == 0)
+            layout.trayStart = std::min(layout.trayStart, span->start);
+        SysFreeString(className);
+        if (FAILED(hr)) return false;
+        layout.spans.push_back(*span);
+        ++visibleCount;
     }
-    buttons->Release();
-    return SUCCEEDED(hr) && visibleCount > 0;
+    return visibleCount > 0;
 }
 
 static bool MeasureTaskbar(HWND taskbar, TaskbarLayoutSnapshot& layout) {
@@ -199,10 +202,10 @@ static DWORD WINAPI ScanThread(LPVOID) {
                      IID_IUIAutomation, reinterpret_cast<void**>(&g_uia));
     ULONGLONG lastScan = 0;
     while (!g_scanStop.load()) {
-        // Wait for a request, but refresh on our own at least once a second so
-        // the snapshot never goes stale even if no shell event arrives.
-        if (WaitForSingleObject(g_scanEvent, 1000) == WAIT_FAILED) break;
+        // Explorer events wake this immediately; 2s bounds missed-event recovery.
+        if (WaitForSingleObject(g_scanEvent, g_scanPaused ? INFINITE : 2000) == WAIT_FAILED) break;
         if (g_scanStop.load()) break;
+        if (g_scanPaused) continue;
         ULONGLONG now = GetTickCount64();
         // Explorer's own events fire during a query, so coalesce bursts.
         if (lastScan && now - lastScan < 250) continue;
@@ -215,11 +218,13 @@ static DWORD WINAPI ScanThread(LPVOID) {
             current.edge != snapshot.edge || taskbar != g_hookTaskbar.load()) continue;
         snapshot.measuredAt = GetTickCount64();
         snapshot.valid = true;
-        {
-            AcquireSRWLockExclusive(&g_layoutLock);
-            g_layout = std::move(snapshot);
-            ReleaseSRWLockExclusive(&g_layoutLock);
-        }
+        AcquireSRWLockExclusive(&g_layoutLock);
+        bool changed = !g_layout.CanReuse(snapshot.width, snapshot.height, snapshot.measuredAt, snapshot.edge) ||
+                       g_layout.trayStart != snapshot.trayStart || g_layout.spans != snapshot.spans;
+        g_layout = std::move(snapshot);
+        ReleaseSRWLockExclusive(&g_layoutLock);
+        HWND window = g_hMainWnd.load();
+        if (changed && window) PostMessageW(window, WM_TASKBAR_SYNC, 0, 0);
     }
     ReleaseUiaTaskbar();
     if (g_uia) { g_uia->Release(); g_uia = NULL; }
@@ -306,12 +311,15 @@ HWND SelectedTaskbar() {
     return FindWindowW(L"Shell_TrayWnd", nullptr);
 }
 
+void RefreshOverlay(HWND hWnd) {
+    if (!g_scanPaused && hWnd && IsWindowVisible(hWnd)) InvalidateRect(hWnd, nullptr, FALSE);
+}
+
 void SyncWithTaskbar(HWND hWnd) {
     if (!hWnd || !IsWindow(hWnd)) return;
     if (g_syncing) return;
     g_syncing = true;
     struct SyncGuard { ~SyncGuard() { g_syncing = false; } } guard;
-    SetPlacementTimer(hWnd, 100);
     bool layoutChanged = g_syncPending.exchange(false);
     HWND taskbar = SelectedTaskbar();
     if (taskbar != g_hTaskbar) {
@@ -323,13 +331,16 @@ void SyncWithTaskbar(HWND hWnd) {
         g_hTaskbar = taskbar;
         InitTaskbarHooks(hWnd);
     }
+    bool wasAttached = IsAttachedToTaskbar(hWnd, taskbar);
+    // Attached children follow Explorer. Only poll quickly during startup or without hooks.
+    SetPlacementTimer(hWnd, wasAttached && g_hHookLoc && g_hHookShow && g_hHookHide ? 1000 : 100);
     if (!g_hTaskbar || !IsWindowVisible(g_hTaskbar)) {
+        g_scanPaused = true;
         ShowWindow(hWnd, SW_HIDE);
         return;
     }
     // Parent to the taskbar as soon as it exists. A child rides the taskbar
     // as it slides, so it needs no separate show and hide.
-    bool wasAttached = IsAttachedToTaskbar(hWnd, taskbar);
     bool attached = EnsureTaskbarChild(hWnd, taskbar);
     if (!attached && (GetWindowLongPtrW(hWnd, GWL_STYLE) & WS_CHILD)) {
         // The window was orphaned by a taskbar that has been replaced. It is
@@ -342,11 +353,15 @@ void SyncWithTaskbar(HWND hWnd) {
     // setup. A layered window can be WS_VISIBLE without drawing anything.
     if (attached && !wasAttached) InvalidateRect(hWnd, NULL, FALSE);
     TaskbarLayoutSnapshot bar;
-    bool open;
-    if (!TaskbarGeometry(taskbar, bar, &open) || (!attached && !open)) {
+    bool open, collapsed;
+    if (!TaskbarGeometry(taskbar, bar, &open, &collapsed) || (!attached && !open)) {
+        g_scanPaused = true;
         ShowWindow(hWnd, SW_HIDE);
         return;
     }
+    const bool paused = collapsed || g_overlayHidden || g_fullscreenHidden;
+    const bool resumed = g_scanPaused.exchange(paused) && !paused;
+    if (resumed) InvalidateRect(hWnd, nullptr, FALSE);
     const bool edgeChanged = bar.edge != g_taskbarEdge;
     const bool side = IsSideTaskbar(bar.edge);
     if (side != IsSideTaskbar(g_taskbarEdge)) std::swap(g_curWidth, g_monitorHeight);
@@ -359,16 +374,17 @@ void SyncWithTaskbar(HWND hWnd) {
     // The measurement itself happens on the worker thread, so this never blocks.
     // Ask for a fresh scan when the shell reported a layout change; otherwise
     // the worker refreshes the snapshot on its own.
-    if (layoutChanged || edgeChanged || thickness != cross) RequestScan();
+    if (!paused && (resumed || layoutChanged || edgeChanged || thickness != cross)) RequestScan();
     TaskbarLayoutSnapshot snapshot;
     {
         AcquireSRWLockShared(&g_layoutLock);
         snapshot = g_layout;
         ReleaseSRWLockShared(&g_layoutLock);
     }
-    ULONGLONG now = GetTickCount64();
-
-    bool knownLayout = snapshot.CanReuse(bar.width, bar.height, now, bar.edge);
+    // Keep the last measured gap through auto-hide and the first frame back.
+    // The scan requested on reveal will refresh it without moving over the tray.
+    const auto layoutTime = paused || resumed ? snapshot.measuredAt : GetTickCount64();
+    bool knownLayout = snapshot.CanReuse(bar.width, bar.height, layoutTime, bar.edge);
     int trayStart = knownLayout ? snapshot.trayStart : length;
     int preferred = PreferredPosition(length, required, trayStart);
     TaskbarGap gap = {0, length};
@@ -387,7 +403,7 @@ void SyncWithTaskbar(HWND hWnd) {
     int target = freePosition.value_or(knownLayout ? gap.start :
         std::clamp(preferred, 0, std::max(0, trayStart - required)));
     int extent = freePosition ? required : knownLayout ? gap.length : std::min(required, trayStart);
-    if (extent <= 0 || g_overlayHidden) {
+    if (extent <= 0 || g_overlayHidden || g_fullscreenHidden) {
         ShowWindow(hWnd, SW_HIDE);
         return;
     }

@@ -88,6 +88,66 @@ static void AddTrayIcon() {
 
 static void CreateMonitorWindow(HINSTANCE hInstance);
 static void RefreshTrayTooltip();
+static int manualOverride = -1;
+
+static void RefreshMonitoring(HWND monitor,bool force = false) {
+    if (!monitor) return;
+    const auto& a = g_config.automation;
+    bool apps = *a.appNames[0] || *a.appNames[1] || *a.appNames[2];
+    bool enabled = apps || a.adaptive || a.hideFullscreen || std::any_of(a.profiles.begin(),a.profiles.end(),[](int p){return p>=0;});
+    if (force) {
+        if (enabled) SetTimer(g_hHostWnd,8,1000,nullptr);
+        else KillTimer(g_hHostWnd,8);
+    }
+    SYSTEM_POWER_STATUS power{};
+    int ac = enabled && GetSystemPowerStatus(&power) ? power.ACLineStatus : -1;
+    bool battery = ac == 0 && power.BatteryFlag != 128;
+    LASTINPUTINFO last{sizeof(last)};
+    bool idle = a.adaptive && GetLastInputInfo(&last) && GetTickCount()-last.dwTime >= DWORD(a.idleSeconds*1000);
+    QUERY_USER_NOTIFICATION_STATE state{};
+    bool gaming = enabled && SUCCEEDED(SHQueryUserNotificationState(&state)) && state==QUNS_RUNNING_D3D_FULL_SCREEN;
+    HWND foreground = enabled ? GetForegroundWindow() : nullptr;
+    bool full = false;
+    wchar_t path[1024]{};
+    if (foreground && foreground != GetDesktopWindow() && foreground != GetShellWindow() && foreground != g_hTaskbar && !IsIconic(foreground)) {
+        DWORD pid=0;
+        GetWindowThreadProcessId(foreground,&pid);
+        if (pid != GetCurrentProcessId()) {
+            MONITORINFO info{sizeof(info)};
+            RECT r;
+            if (GetWindowRect(foreground,&r) && GetMonitorInfoW(MonitorFromWindow(foreground,MONITOR_DEFAULTTONEAREST),&info)) {
+                auto& screen = info.rcMonitor;
+                full = r.left<=screen.left && r.top<=screen.top && r.right>=screen.right && r.bottom>=screen.bottom &&
+                       !(GetWindowLongPtrW(foreground,GWL_STYLE) & WS_CAPTION);
+            }
+            if (apps) {
+                HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+                if (process) {
+                    DWORD count=_countof(path);
+                    if (!QueryFullProcessImageNameW(process,0,path,&count)) path[0]=0;
+                    CloseHandle(process);
+                }
+            }
+        }
+    }
+    const auto* slash = wcsrchr(path,L'\\');
+    int profile = a.Profile(slash ? slash+1 : path,gaming,full,ac);
+    if (profile != manualOverride) manualOverride = -1;
+    if (profile == manualOverride) profile = -1;
+    int normal = profile >= 0 ? int(g_config.profiles[profile].interval) : g_config.refreshRateMs;
+    int rate = a.Rate(normal,gaming,idle,battery);
+    bool hide = a.hideFullscreen && (gaming || full);
+    if (!force && profile == g_autoProfile && rate == g_effectiveRate && hide == g_fullscreenHidden) return;
+    bool refresh = force || profile != g_autoProfile;
+    g_autoProfile = profile;
+    g_effectiveRate = rate;
+    g_fullscreenHidden = hide;
+    SetTimer(monitor,TIMER_METRICS,rate,nullptr);
+    if (refresh) UpdateAllMetrics();
+    SyncWithTaskbar(monitor);
+    InvalidateRect(monitor,nullptr,FALSE);
+}
+
 static void SwitchProfile(HWND monitor, int index) {
     const auto previous = g_config;
     if (!ApplyProfileToConfig(g_config, index)) return;
@@ -96,9 +156,8 @@ static void SwitchProfile(HWND monitor, int index) {
         return;
     }
     RefreshProfileSettings();
-    SetTimer(monitor, TIMER_METRICS, g_config.refreshRateMs, NULL);
-    UpdateAllMetrics();
-    SyncWithTaskbar(monitor);
+    if (g_autoProfile >= 0) manualOverride = g_autoProfile;
+    RefreshMonitoring(monitor,true);
     g_forcePresent = true;
     InvalidateRect(monitor, nullptr, FALSE);
 }
@@ -167,22 +226,26 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     }
     switch (msg) {
     case WM_CREATE:
-        SetTimer(hWnd, 3, 200, NULL);
+        SetTimer(hWnd, 3, 1000, NULL);
         return 0;
     case WM_TIMER:
         if (wParam == 3) RecoverMonitorWindow();
         if (wParam == 4) CheckForUpdates();
+        if (wParam == 8) RefreshMonitoring(g_hWnd);
         if (wParam == TIMER_ELEVATION) { PollElevatedRestart(hWnd); RefreshHardwareSensorStatus(); }
         return 0;
     case WM_APPLY_HOTKEYS: {
         ReleaseHotkeys(hWnd);
         if (!wParam) return 0;
-        constexpr UINT mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-        if (RegisterHotKey(hWnd, HOTKEY_TOGGLE_OVERLAY, mods, 'M') &&
-            RegisterHotKey(hWnd, HOTKEY_CYCLE_PROFILE, mods, 'P')) return 0;
+        auto assign = [hWnd](int id,DWORD code) {
+            UINT m = HIBYTE(code);
+            UINT mods = MOD_NOREPEAT | (m & HOTKEYF_CONTROL ? MOD_CONTROL : 0) |
+                        (m & HOTKEYF_ALT ? MOD_ALT : 0) | (m & HOTKEYF_SHIFT ? MOD_SHIFT : 0);
+            return RegisterHotKey(hWnd,id,mods,LOBYTE(code));
+        };
+        if (assign(HOTKEY_TOGGLE_OVERLAY,g_config.automation.toggle) && assign(HOTKEY_CYCLE_PROFILE,g_config.automation.cycle)) return 0;
         ReleaseHotkeys(hWnd);
-        MessageBoxW(g_hSettingsWnd, L"Windows couldn't register Ctrl+Alt+M and Ctrl+Alt+P. "
-                    L"Check for conflicting shortcuts and enable global hotkeys again.",
+        MessageBoxW(g_hSettingsWnd, L"A shortcut is already in use. Choose another in System > Automation and shortcuts.",
                     L"TaskbarMonitor shortcuts", MB_OK | MB_ICONWARNING);
         return 1;
     }
@@ -193,7 +256,7 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         ReceiveActivity(g_nid);
         RefreshTrayTooltip();
         RefreshHardwareSensorStatus();
-        if (!g_overlayHidden && g_hWnd && IsWindow(g_hWnd)) InvalidateRect(g_hWnd, NULL, FALSE);
+        RefreshOverlay(g_hWnd);
         if (g_sensorAccessRequest != SensorAccessRequest::None) {
             HardwareSensorStatus status = GetHardwareSensorStatus();
             bool missingCpu = g_config.useLibreHardware && g_config.showCPUTemp &&
@@ -214,6 +277,10 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_TRAYICON:
         RecoverMonitorWindow();
         if (g_hWnd) SendMessageW(g_hWnd, msg, wParam, lParam);
+        return 0;
+    case WM_CLOSE:
+        if (IsWindow(g_hSettingsWnd)) SendMessageW(g_hSettingsWnd,WM_CLOSE,0,0);
+        if (!IsWindow(g_hSettingsWnd)) DestroyWindow(hWnd);
         return 0;
     case WM_DESTROY:
         ReleaseHotkeys(hWnd);
@@ -248,6 +315,10 @@ static void RefreshTrayTooltip() {
 
 LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_APPLY_MONITORING:
+        manualOverride = -1;
+        RefreshMonitoring(hWnd,true);
+        return 0;
     case WM_APPLY_HOTKEYS:
         if (!wParam && g_overlayHidden) {
             g_overlayHidden = false;
@@ -262,7 +333,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             SyncWithTaskbar(hWnd);
             if (!g_overlayHidden) InvalidateRect(hWnd, nullptr, FALSE);
         } else if (wParam == HOTKEY_CYCLE_PROFILE) {
-            SwitchProfile(hWnd, (g_config.activeProfile + 1) % g_config.profiles.size());
+            SwitchProfile(hWnd, (MonitoringConfig().activeProfile + 1) % g_config.profiles.size());
         }
         return 0;
     case WM_REQUEST_ELEVATION:
@@ -282,7 +353,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             g_initialized = true;
         }
-        SetTimer(hWnd, TIMER_METRICS, g_config.refreshRateMs, NULL);
+        SetTimer(hWnd,TIMER_METRICS,g_effectiveRate ? g_effectiveRate : g_config.refreshRateMs,NULL);
         if (g_config.appearance.mode == Rotating) SetTimer(hWnd,TIMER_ROTATE,g_config.appearance.rotationSec*1000,nullptr);
         break;
     }
@@ -308,6 +379,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_CANCELMODE:
         UpdateReadingTip(hWnd,-1);
         break;
+    case WM_RBUTTONUP: {
+        if (g_config.clickThrough) return 0;
+        POINT pt{short(LOWORD(lParam)),short(HIWORD(lParam))};
+        int id = ReadingAt(pt);
+        UpdateReadingTip(hWnd,-1);
+        if (id >= 0 && ClientToScreen(hWnd,&pt)) ShowReadingMenu(hWnd,pt,id);
+        return 0;
+    }
     case WM_SHOWWINDOW:
         if (!wParam) UpdateReadingTip(hWnd,-1);
         return DefWindowProcW(hWnd,msg,wParam,lParam);
@@ -391,7 +470,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (wParam == TIMER_METRICS) {
             UpdateAllMetrics();
         } else if (wParam == TIMER_ROTATE) {
-            InvalidateRect(hWnd,nullptr,FALSE);
+            RefreshOverlay(hWnd);
         } else if (wParam == TIMER_PLACEMENT) {
             TickTaskbarPlacement(hWnd);
         } else if (wParam == TIMER_SCROLL) {
@@ -507,7 +586,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
         return 0;
     }
 
-    INITCOMMONCONTROLSEX icex = { sizeof(INITCOMMONCONTROLSEX), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
+    INITCOMMONCONTROLSEX icex = { sizeof(INITCOMMONCONTROLSEX), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_HOTKEY_CLASS };
     InitCommonControlsEx(&icex);
 
     if (!ShowLicenseDialog(hInstance)) {
@@ -588,6 +667,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
     wcscpy_s(g_nid.szTip, L"TaskbarMonitor");
     AddTrayIcon();
 
+    RefreshMonitoring(g_hWnd,true);
     RefreshTrayTooltip();
     if (g_config.hotkeysEnabled && SendMessageW(g_hHostWnd, WM_APPLY_HOTKEYS, TRUE, 0)) {
         g_config.hotkeysEnabled = false;
@@ -604,6 +684,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == 'F' && (GetKeyState(VK_CONTROL) & 0x8000) &&
+            g_hSettingsWnd && GetAncestor(msg.hwnd,GA_ROOT) == g_hSettingsWnd) {
+            HWND search = GetDlgItem(g_hSettingsWnd,IDC_SEARCH);
+            SetFocus(search);
+            SendMessageW(search,EM_SETSEL,0,-1);
+            continue;
+        }
         if (g_hSettingsWnd && IsWindow(g_hSettingsWnd) && IsDialogMessageW(g_hSettingsWnd, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);

@@ -15,6 +15,7 @@
 
 struct OccupiedSpan {
     int start, end;
+    bool operator==(const OccupiedSpan& other) const { return start == other.start && end == other.end; }
 };
 
 struct TaskbarGap {

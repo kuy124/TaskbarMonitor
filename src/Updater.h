@@ -1,4 +1,4 @@
 #pragma once
 #include "Common.h"
 
-void CheckForUpdates();
+bool CheckForUpdates(bool manual = false);

@@ -9,3 +9,4 @@ void SetSettingsOwner(HWND owner);
 void RefreshProfileSettings();
 void RefreshHardwareSensorStatus();
 void ShowTemperatureSettings();
+void ShowReadingMenu(HWND monitor, POINT point, int id);

@@ -2,11 +2,22 @@
 #include "NetworkRate.h"
 #include "TemperatureEstimate.h"
 #include "WindowsUI.h"
+#include "Theme.h"
 #include <algorithm>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <optional>
 
 static ActivityHistory history;
+static std::optional<ActivityHistory> frozen;
+static const ActivityHistory& ChartData() { return frozen ? *frozen : history; }
+bool ChartsPaused() { return frozen.has_value(); }
+void SetChartsPaused(bool paused) {
+    if (paused && !frozen) frozen = history;
+    else if (!paused) frozen.reset();
+}
+static constexpr int dashboardIds[] = {Series::Cpu,Series::Gpu,Series::Ram,Series::DiskActivity,Series::Download,Series::Upload};
+static RECT chartAreas[6];
 static HWND dashboardPage;
 static RECT dashboardBounds;
 static bool trayOpen;
@@ -16,7 +27,40 @@ void PreviewHistoryRange(int minutes) { previewMinutes = minutes; }
 static int HistoryMinutes() { return previewMinutes ? previewMinutes : g_config.historyMinutes; }
 static ULONGLONG HistoryDuration() { return ULONGLONG(HistoryMinutes()) * 60000; }
 
-void ResetSessionStats() { history.ResetStats(); }
+void ResetSessionStats() { history.ResetStats(); if (frozen) frozen->ResetStats(); }
+
+int DashboardHit(POINT point, double& fraction) {
+    point.x -= dashboardBounds.left;
+    point.y -= dashboardBounds.top;
+    for (int i=0;i<6;++i) {
+        RECT r = chartAreas[i];
+        if (!PtInRect(&r,point)) continue;
+        fraction = double(point.x-r.left)/std::max(1L,r.right-r.left-1);
+        return dashboardIds[i];
+    }
+    return -1;
+}
+
+std::wstring ChartPoint(int id,int compare,double fraction) {
+    const auto& samples = ChartData().samples;
+    if (samples.empty() || id < 0 || id >= Series::Count) return {};
+    auto age = ULONGLONG((1-std::clamp(fraction,0.,1.))*HistoryDuration());
+    auto time = samples.back().time - std::min(age,samples.back().time);
+    auto it = std::lower_bound(samples.begin(),samples.end(),time,[](const auto& s,ULONGLONG t){return s.time < t;});
+    if (it != samples.begin() && time-(it-1)->time < it->time-time) --it;
+    auto delta = samples.back().time-it->time;
+    if (delta > HistoryDuration() || std::abs(double(age)-double(delta)) > std::max(1000,it->interval)) return L"No sample at this time";
+    wchar_t stamp[32];
+    auto& t = it->localTime;
+    swprintf_s(stamp,L"%02d:%02d:%02d",t.wHour,t.wMinute,t.wSecond);
+    std::wstring text = stamp;
+    for (int series : {id,compare}) if (series >= 0 && series < Series::Count) {
+        bool estimated = (series == Series::CpuTemp && it->estimated[0]) || (series == Series::GpuTemp && it->estimated[1]);
+        text += L"   "; text += Series::titles[series];
+        text += L": " + ReadingText(series,it->value[series],g_config,estimated);
+    }
+    return text;
+}
 
 std::array<double,12> RecentValues(int id) {
     std::array<double,12> result;
@@ -26,10 +70,10 @@ std::array<double,12> RecentValues(int id) {
     return result;
 }
 
-static std::wstring CurrentReading(int id) {
+static std::wstring CurrentReading(int id, const ActivityHistory& data = history) {
     std::wstring text = Series::titles[id];
-    if (history.samples.empty()) return text + L"\r\nWaiting for the first reading";
-    const auto& sample = history.samples.back();
+    if (data.samples.empty()) return text + L"\r\nWaiting for the first reading";
+    const auto& sample = data.samples.back();
     bool temp = id == Series::CpuTemp || id == Series::GpuTemp;
     bool estimated = temp && sample.estimated[id-Series::CpuTemp];
     text += L": " + ReadingText(id,sample.value[id],g_config,estimated);
@@ -56,6 +100,7 @@ std::wstring ReadingDetails(int id) {
 }
 
 void SetDashboardPage(HWND page, RECT bounds) {
+    if (!page) SetChartsPaused(false);
     dashboardPage = page;
     dashboardBounds = bounds;
     SetDashboardSampling(page || trayOpen);
@@ -92,13 +137,14 @@ void ReceiveActivity(const NOTIFYICONDATAW& tray) {
     g_metrics = GetLatestMetrics(&sampled, &time);
     if (time == previous) return; // Sensor probes also post WM_METRICS_READY.
     previous = time;
-    if (sampled.alerts != g_config.alerts || sampled.alertCooldownSec != g_config.alertCooldownSec ||
-        sampled.useLibreHardware != g_config.useLibreHardware || sampled.rules.critical != g_config.rules.critical ||
+    const auto effective = MonitoringConfig();
+    if (sampled.alerts != effective.alerts || sampled.alertCooldownSec != g_config.alertCooldownSec ||
+        sampled.useLibreHardware != g_config.useLibreHardware || sampled.rules.critical != effective.rules.critical ||
         sampled.rules.sustain != g_config.rules.sustain || sampled.rules.sensorLoss != g_config.rules.sensorLoss) return;
     if (sampled.targetDrive[0] != g_config.targetDrive[0] || _wcsicmp(sampled.netAdapter, g_config.netAdapter) != 0) return;
     unsigned raised = history.Record(time, g_metrics, sampled);
     if (trayOpen) ui::RefreshTrayHeader();
-    if (dashboardPage) InvalidateRect(dashboardPage, &dashboardBounds, FALSE);
+    if (dashboardPage && !frozen) InvalidateRect(dashboardPage, &dashboardBounds, FALSE);
     if (!(raised | history.recoveredMask | history.failedMask | history.restoredMask)) return;
     SYSTEMTIME now;
     GetLocalTime(&now);
@@ -138,8 +184,27 @@ void ReceiveActivity(const NOTIFYICONDATAW& tray) {
     if (*note.szInfo) Shell_NotifyIconW(NIM_MODIFY, &note);
 }
 
-static void Trend(HDC dc, RECT r, const ui::Style& style, int series, COLORREF ink, double maximum, bool compact) {
-    const auto& latest = history.samples.back();
+// Keep the ends of each continuous run and the extremes in each pixel, in time order.
+static void ReduceTrend(std::vector<Gdiplus::PointF>& points) {
+    if (points.size() < 4) return;
+    auto out = points.begin() + 1;
+    auto last = points.end() - 1;
+    for (auto first = out; first != last;) {
+        auto end = first + 1;
+        while (end != last && int(end->X) == int(first->X)) ++end;
+        auto [low, high] = std::minmax_element(first, end, [](auto a, auto b) { return a.Y < b.Y; });
+        if (high < low) std::swap(low, high);
+        *out++ = *low;
+        if (high != low) *out++ = *high;
+        first = end;
+    }
+    *out++ = *last;
+    points.erase(out, points.end());
+}
+
+static void Trend(HDC dc, RECT r, const ui::Style& style, int series, COLORREF ink, double maximum, bool compact, bool comparison = false) {
+    const auto& data = compact ? history : ChartData();
+    const auto& latest = data.samples.back();
     for (int i = 0; compact && i <= 4; ++i) {
         int x = r.left + (r.right-r.left)*i/4;
         ui::Fill(dc, {x,r.top,x+1,r.bottom}, style.edge);
@@ -151,40 +216,50 @@ static void Trend(HDC dc, RECT r, const ui::Style& style, int series, COLORREF i
     Gdiplus::Color color(GetRValue(ink), GetGValue(ink), GetBValue(ink));
     Gdiplus::Pen pen(color, 1.8f * style.dpi / 96);
     pen.SetLineJoin(Gdiplus::LineJoinRound);
+    if (comparison) pen.SetDashStyle(Gdiplus::DashStyleDash);
     Gdiplus::GraphicsPath path, fill;
-    const bool shade = !compact && !style.highContrast;
-    Gdiplus::PointF previous;
-    // Close each continuous run at the baseline. Missing samples stay blank.
+    const bool shade = !compact && !style.highContrast && !comparison;
+    const auto duration = HistoryDuration();
+    const auto start = latest.time - std::min(latest.time, duration);
+    auto first = std::lower_bound(data.samples.begin(), data.samples.end(), start,
+        [](const auto& sample, ULONGLONG t) { return sample.time < t; });
+    static std::vector<Gdiplus::PointF> points;
+    points.clear();
+    points.reserve(data.samples.end() - first);
+    // Split at missing samples before reducing the path so gaps stay blank.
     auto finish = [&] {
-        if (shade && fill.GetPointCount()) {
-            fill.AddLine(previous.X, previous.Y, previous.X, float(r.bottom));
-            fill.CloseFigure();
+        if (points.size() >= 2) {
+            if (points.size() > 2 * size_t(r.right - r.left)) ReduceTrend(points);
+            path.StartFigure();
+            path.AddLines(points.data(), int(points.size()));
+            if (shade) {
+                const auto& a = points.front();
+                const auto& b = points.back();
+                fill.AddLine(a.X, float(r.bottom), a.X, a.Y);
+                fill.AddLines(points.data(), int(points.size()));
+                fill.AddLine(b.X, b.Y, b.X, float(r.bottom));
+                fill.CloseFigure();
+            }
         }
+        points.clear();
     };
     ULONGLONG last = 0;
-    for (const auto& s : history.samples) {
-        if (latest.time - s.time > HistoryDuration()) continue;
+    for (auto it = first; it != data.samples.end(); ++it) {
+        const auto& s = *it;
         double v = s.value[series];
         if (!std::isfinite(v) || v < 0) {
-            if (last) finish();
-            last = 0;
+            finish();
             continue;
         }
-        float x = r.right - float(latest.time - s.time) * (r.right - r.left) / HistoryDuration();
+        if (!points.empty() && s.time - last > ULONGLONG(s.interval * 2 + 1000)) finish();
+        float x = r.right - float(latest.time - s.time) * (r.right - r.left) / duration;
         float y = r.bottom - float((r.bottom - r.top) * std::min(v / maximum, 1.0));
-        Gdiplus::PointF point(x, y);
-        if (last && s.time - last <= ULONGLONG(g_config.refreshRateMs * 2 + 1000)) {
-            path.AddLine(previous, point);
-            if (shade) fill.AddLine(previous, point);
-        } else {
-            if (last) finish();
-            path.StartFigure();
-            if (shade) fill.AddLine(x, float(r.bottom), x, y);
-        }
-        previous = point;
+        points.emplace_back(x, y);
         last = s.time;
     }
-    if (last) finish();
+    const bool hasLatest = !points.empty();
+    const float latestY = hasLatest ? points.back().Y : 0;
+    finish();
     if (fill.GetPointCount()) {
         int topAlpha = style.dark ? 90 : 120;
         int bottomAlpha = style.dark ? 18 : 30;
@@ -194,34 +269,40 @@ static void Trend(HDC dc, RECT r, const ui::Style& style, int series, COLORREF i
         graph.FillPath(&wash, &fill);
     }
     graph.DrawPath(&pen, &path);
-    if (last) {
+    if (hasLatest) {
         float radius = float(style.px(3));
         Gdiplus::SolidBrush dot(color);
-        graph.FillEllipse(&dot, previous.X-radius, previous.Y-radius, radius*2, radius*2);
+        graph.FillEllipse(&dot, r.right-radius, latestY-radius, radius*2, radius*2);
     }
 }
 
-void DrawReadingChart(HDC dc, RECT area, const ui::Style& style, int id) {
+void DrawReadingChart(HDC dc, RECT area, const ui::Style& style, int id, int compare) {
     ui::Fill(dc,area,style.card);
-    auto stats = history.Stats(id,HistoryDuration());
-    if (!stats.count) {
-        ui::Text(dc,area,style.body,style.secondary,history.samples.empty() ? L"Waiting for the first reading..." :
+    const auto& data = ChartData();
+    auto stats = data.Stats(id,HistoryDuration());
+    auto other = compare >= 0 ? data.Stats(compare,HistoryDuration()) : ReadingStats{};
+    if (!stats.count && !other.count) {
+        ui::Text(dc,area,style.body,style.secondary,data.samples.empty() ? L"Waiting for the first reading..." :
             L"No samples in this range. Check the reading in Metrics.",DT_CENTER);
         return;
     }
     InflateRect(&area,-style.px(8),-style.px(10));
     double maximum = *Series::units[id] == L'%' ? 100.0 : std::max(1.0,stats.maximum);
-    Trend(dc,area,style,id,style.highContrast ? style.text : style.accent,maximum,false);
+    double second = compare >= 0 && *Series::units[compare] == L'%' ? 100.0 : std::max(1.,other.maximum);
+    if (compare >= 0 && !wcscmp(Series::units[compare],Series::units[id])) maximum = second = std::max(maximum,second);
+    if (stats.count) Trend(dc,area,style,id,style.highContrast ? style.text : style.accent,maximum,false);
+    if (other.count) Trend(dc,area,style,compare,style.highContrast ? style.text : Readable(RGB(217,133,33),ui::Luminance(style.card)),second,false,true);
 }
 
 void DrawReadingSummary(HDC dc, RECT area, const ui::Style& style, int id) {
     ui::Fill(dc,area,style.card);
     const int height = (area.bottom-area.top)/4;
     RECT current{area.left,area.top,area.right,area.top+height};
-    ui::Text(dc,current,style.strong,style.text,history.samples.empty() ? Series::titles[id] : CurrentReading(id).c_str());
+    const auto& data = ChartData();
+    ui::Text(dc,current,style.strong,style.text,data.samples.empty() ? Series::titles[id] : CurrentReading(id,data).c_str());
     const wchar_t* headings[] = {L"Period",L"Minimum",L"Maximum",L"Average"};
     const auto range = std::to_wstring(HistoryMinutes()) + L" min";
-    const ReadingStats stats[] = {history.Stats(id,HistoryDuration()),history.session[id]};
+    const ReadingStats stats[] = {data.Stats(id,HistoryDuration()),data.session[id]};
     for (int col=0; col<4; ++col) {
         int width = area.right-area.left;
         RECT cell{area.left+width*col/4,current.bottom,area.left+width*(col+1)/4,current.bottom+height};
@@ -261,11 +342,13 @@ static int TextWidth(HDC dc, HFONT font, const wchar_t* text) {
 static void DrawReadout(HDC dc, RECT area, const ui::Style& style, bool compact) {
     auto px = [&](int n) { return style.px(n); };
     ui::Fill(dc, area, compact ? style.card : style.window);
-    if (history.samples.empty()) {
+    const auto& data = compact ? history : ChartData();
+    if (data.samples.empty()) {
+        if (!compact) for (auto& r : chartAreas) r = {};
         ui::Text(dc, area, style.body, style.text, L"Waiting for the first reading...", DT_CENTER);
         return;
     }
-    const auto& sample = history.samples.back();
+    const auto& sample = data.samples.back();
     const auto& v = sample.value;
     int left = area.left + px(16), right = area.right - px(16);
     int start = left + px(92), end = right - px(94);
@@ -277,21 +360,21 @@ static void DrawReadout(HDC dc, RECT area, const ui::Style& style, bool compact)
         ui::Text(dc, {start,area.top,end,top}, style.caption, style.secondary, L"Now", DT_RIGHT);
         ui::Text(dc, {end,area.top,right,top}, style.caption, style.secondary, L"Current", DT_RIGHT);
     }
-    const int ids[] = {Series::Cpu, Series::Gpu, Series::Ram, Series::DiskActivity, Series::Download, Series::Upload};
     const wchar_t* labels[] = {L"CPU", L"GPU", L"Memory", L"Disk", L"Download", L"Upload"};
     const wchar_t* icons[] = {L"\xe950", L"\xe7f4", L"\xe964", L"\xeda2", L"\xe74b", L"\xe74a"};
     const int gap = px(10), middle = (area.left + area.right)/2;
     const int height = bottom - area.top - gap*2;
     const int rows[] = {0, height*38/100, height*70/100, height};
     for (int i = 0; i < 6; ++i) {
-        int id = ids[i];
+        int id = dashboardIds[i];
+        auto stats = compact && i < 4 ? ReadingStats{} : data.Stats(id,HistoryDuration());
         wchar_t detail[48]{}, value[48]{};
         double maximum = 100;
         if (i == 0) {
             wcscpy_s(detail,ReadingText(Series::CpuTemp,v[Series::CpuTemp],g_config,sample.estimated[0]).c_str());
             if (!compact && sample.cpuClockGHz > 0) {
                 wchar_t freq[24];
-                swprintf_s(freq, L"  \u00b7  %.2f GHz", sample.cpuClockGHz);
+                swprintf_s(freq, L"  %.1f GHz", sample.cpuClockGHz);
                 wcscat_s(detail, freq);
             }
         }
@@ -307,11 +390,11 @@ static void DrawReadout(HDC dc, RECT area, const ui::Style& style, bool compact)
                 wcscat_s(detail, commit);
             }
         }
-        if (i == 3 && v[Series::FreeSpace] >= 0) swprintf_s(detail, L"%lc: %.0f GB free", history.drive, v[Series::FreeSpace]);
+        if (i == 3 && v[Series::FreeSpace] >= 0) swprintf_s(detail, L"%lc: %.0f GB free", data.drive, v[Series::FreeSpace]);
         if (i >= 4) {
             bool bits = g_config.netUnit == NET_UNIT_BITS;
             FormatNetworkSpeed(v[id], bits, value, _countof(value));
-            maximum = history.Stats(id,HistoryDuration()).maximum;
+            maximum = stats.maximum;
             if (!compact && maximum >= 0) {
                 wchar_t peak[32];
                 FormatNetworkSpeed(maximum, bits, peak, _countof(peak));
@@ -350,7 +433,26 @@ static void DrawReadout(HDC dc, RECT area, const ui::Style& style, bool compact)
         }
         HFONT font = TextWidth(dc, style.title, value) <= number.right-number.left ? style.title : style.strong;
         ui::Text(dc, number, font, style.text, value, DT_RIGHT);
-        Trend(dc, {x,y+head+px(3),edge,next-px(11)}, style, id, ink, maximum, false);
+        int foot = next-px(23);
+        if (stats.count) {
+            auto numberText = [&](double n) {
+                if (i < 4) return std::to_wstring(int(std::round(n)))+L"%";
+                wchar_t speed[32]; FormatNetworkSpeed(n,g_config.netUnit == NET_UNIT_BITS,speed,_countof(speed));
+                return std::wstring(speed);
+            };
+            auto text = L"Min " + numberText(stats.minimum) + L"   Max " + numberText(stats.maximum) + L"   Avg " + numberText(stats.Average());
+            if (TextWidth(dc,style.caption,text.c_str()) > edge-x && i>=4) {
+                auto compactRate = [&](double n) {
+                    auto rate=numberText(n);
+                    auto space=rate.find(L' ');
+                    return space==rate.npos ? rate : rate.substr(0,space)+rate[space+1];
+                };
+                text=L"Min "+compactRate(stats.minimum)+L"   Max "+compactRate(stats.maximum)+L"   Avg "+compactRate(stats.Average());
+            }
+            ui::Text(dc,{x,foot,edge,next-px(3)},style.caption,style.secondary,text.c_str(),DT_CENTER);
+        }
+        chartAreas[i] = {x,y+head,edge,foot-px(2)};
+        Trend(dc, chartAreas[i], style, id, ink, maximum, false);
     }
     if (compact) ui::Fill(dc, {left,bottom,right,bottom+1}, style.edge);
     wchar_t power[80] = L"AC power", uptime[64];
@@ -409,7 +511,7 @@ UINT ui::ShowTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool cl
     SetDashboardSampling(true);
     TrayOptions options{};
     for (int i = 0; i < 3; ++i) options.profileNames[i] = g_config.profileNames[i];
-    options.activeProfile = g_config.activeProfile;
+    options.activeProfile = MonitoringConfig().activeProfile;
     if (g_config.themeSettingsUi && g_config.themeMode == THEME_CUSTOM) {
         int preset = FindThemePreset(g_config);
         options.customPalette = true;

@@ -151,18 +151,18 @@ namespace TaskbarMonitor.Sensors
         [DllImport("ControlLib.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern int ctlClose(ApiHandle api);
 
-        [DllImport("ze_loader.dll", CallingConvention = CallingConvention.Winapi)]
-        private static extern int zesInit(uint flags);
-        [DllImport("ze_loader.dll", CallingConvention = CallingConvention.Winapi)]
-        private static extern int zesDriverGet(ref uint count, [Out] IntPtr[] drivers);
-        [DllImport("ze_loader.dll", CallingConvention = CallingConvention.Winapi)]
-        private static extern int zesDeviceGet(IntPtr driver, ref uint count, [Out] IntPtr[] devices);
-        [DllImport("ze_loader.dll", CallingConvention = CallingConvention.Winapi)]
-        private static extern int zesDeviceEnumTemperatureSensors(IntPtr device, ref uint count, [Out] IntPtr[] sensors);
-        [DllImport("ze_loader.dll", CallingConvention = CallingConvention.Winapi)]
-        private static extern int zesTemperatureGetProperties(IntPtr sensor, ref SysmanTemperatureProperties properties);
-        [DllImport("ze_loader.dll", CallingConvention = CallingConvention.Winapi)]
-        private static extern int zesTemperatureGetState(IntPtr sensor, out double value);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr LoadLibraryExW(string path, IntPtr reserved, uint flags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
+        private static extern IntPtr GetProcAddress(IntPtr module, string name);
+        [DllImport("kernel32.dll")]
+        private static extern bool FreeLibrary(IntPtr module);
+
+        private delegate int SysmanInit(uint flags);
+        private delegate int SysmanDrivers(ref uint count, [Out] IntPtr[] drivers);
+        private delegate int SysmanEnumerate(IntPtr parent, ref uint count, [Out] IntPtr[] items);
+        private delegate int SysmanProperties(IntPtr sensor, ref SysmanTemperatureProperties properties);
+        private delegate int SysmanState(IntPtr sensor, out double value);
 
         [DllImport("nvml.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern int nvmlInit_v2();
@@ -189,7 +189,9 @@ namespace TaskbarMonitor.Sensors
         private static double cachedCpu = -1, cachedGpu = -1;
         private static int cachedCpuSource, cachedGpuSource;
         internal static bool DriverGpuSupported { get; private set; }
-        private static bool igclAttempted, igclReady, sysmanAttempted, sysmanReady, nvmlAttempted, nvmlReady;
+        private static bool igclAttempted, igclReady, nvmlAttempted, nvmlReady;
+        private static IntPtr sysmanLibrary;
+        private static DateTime nextSysmanProbe;
         private static ApiHandle igclApi;
 
         internal static bool Valid(double value)
@@ -252,13 +254,17 @@ namespace TaskbarMonitor.Sensors
                 TryRead(delegate { ReadCpu(ref cachedCpu, ref cachedCpuSource); });
                 if (cachedCpuSource == 0) TryRead(delegate { WmiThermalZone(ref cachedCpu, ref cachedCpuSource); });
                 if (cachedCpuSource == 0) TryRead(delegate { ThermalZoneCounters(ref cachedCpu, ref cachedCpuSource); });
-                TryRead(delegate { WddmGpu(ref cachedGpu, ref cachedGpuSource); });
-                TryRead(delegate { IntelGpu(ref cachedGpu, ref cachedGpuSource); });
-                TryRead(delegate { SysmanGpu(ref cachedGpu, ref cachedGpuSource); });
-                TryRead(delegate { NvmlGpu(ref cachedGpu, ref cachedGpuSource); });
                 TryRead(delegate { EmbeddedGpu(ref cachedGpu, ref cachedGpuSource); });
+                if (SensorSource.Better(11, cachedGpuSource, false))
+                    TryRead(delegate { NvmlGpu(ref cachedGpu, ref cachedGpuSource); });
                 if (SensorSource.Better(13, cachedGpuSource, false))
                     TryRead(delegate { AdlxGpu(ref cachedGpu, ref cachedGpuSource); });
+                if (SensorSource.Better(5, cachedGpuSource, false))
+                    TryRead(delegate { IntelGpu(ref cachedGpu, ref cachedGpuSource); });
+                if (SensorSource.Better(6, cachedGpuSource, false))
+                    TryRead(delegate { SysmanGpu(ref cachedGpu, ref cachedGpuSource); });
+                if (SensorSource.Better(4, cachedGpuSource, false))
+                    TryRead(delegate { WddmGpu(ref cachedGpu, ref cachedGpuSource); });
                 nextProbe = DateTime.UtcNow.AddSeconds(5);
             }
             Offer(cachedCpu, cachedCpuSource, true, ref cpu, ref cpuSource);
@@ -592,36 +598,49 @@ namespace TaskbarMonitor.Sensors
             Offer(IntelTemperature(), 5, false, ref gpu, ref source);
         }
 
-        private static double SysmanTemperature()
+        private static T SysmanExport<T>(string name) where T : class
         {
-            if (sysmanAttempted && !sysmanReady) return -1;
-            if (!sysmanAttempted)
-            {
-                sysmanAttempted = true;
-                try { sysmanReady = zesInit(0) == 0; }
-                catch (Exception error)
-                {
-                    if (!(error is DllNotFoundException || error is EntryPointNotFoundException ||
-                        error is BadImageFormatException)) throw;
-                }
-            }
-            if (!sysmanReady) return -1;
+            IntPtr address = GetProcAddress(sysmanLibrary, name);
+            return address == IntPtr.Zero ? null : Marshal.GetDelegateForFunctionPointer<T>(address);
+        }
+
+        private static void CloseSysman()
+        {
+            if (sysmanLibrary != IntPtr.Zero) FreeLibrary(sysmanLibrary);
+            sysmanLibrary = IntPtr.Zero;
+        }
+
+        private static double SysmanTemperature(ref bool keepLoaded)
+        {
+            var zesDriverGet = SysmanExport<SysmanDrivers>("zesDriverGet");
+            var zesDeviceGet = SysmanExport<SysmanEnumerate>("zesDeviceGet");
+            var zesDeviceEnumTemperatureSensors = SysmanExport<SysmanEnumerate>("zesDeviceEnumTemperatureSensors");
+            var zesTemperatureGetProperties = SysmanExport<SysmanProperties>("zesTemperatureGetProperties");
+            var zesTemperatureGetState = SysmanExport<SysmanState>("zesTemperatureGetState");
+            if (zesDriverGet == null || zesDeviceGet == null || zesDeviceEnumTemperatureSensors == null ||
+                zesTemperatureGetProperties == null || zesTemperatureGetState == null) return -1;
+            // Only a complete, empty enumeration establishes that this driver has no sensors.
+            keepLoaded = true;
             uint driverCount = 0;
-            if (zesDriverGet(ref driverCount, null) != 0 || driverCount == 0 || driverCount > 64) return -1;
+            if (zesDriverGet(ref driverCount, null) != 0 || driverCount > 64) return -1;
             IntPtr[] drivers = new IntPtr[driverCount];
-            if (zesDriverGet(ref driverCount, drivers) != 0) return -1;
+            if (driverCount != 0 && zesDriverGet(ref driverCount, drivers) != 0) return -1;
+            keepLoaded = false;
             double result = -1;
             for (int d = 0; d < Math.Min((int)driverCount, drivers.Length); ++d)
             {
                 uint deviceCount = 0;
-                if (zesDeviceGet(drivers[d], ref deviceCount, null) != 0 || deviceCount == 0 || deviceCount > 64) continue;
+                if (zesDeviceGet(drivers[d], ref deviceCount, null) != 0 || deviceCount > 64) { keepLoaded = true; continue; }
+                if (deviceCount == 0) continue;
                 IntPtr[] devices = new IntPtr[deviceCount];
-                if (zesDeviceGet(drivers[d], ref deviceCount, devices) != 0) continue;
+                if (zesDeviceGet(drivers[d], ref deviceCount, devices) != 0) { keepLoaded = true; continue; }
                 for (int j = 0; j < Math.Min((int)deviceCount, devices.Length); ++j)
                 {
                     uint sensorCount = 0;
-                    if (zesDeviceEnumTemperatureSensors(devices[j], ref sensorCount, null) != 0 ||
-                        sensorCount == 0 || sensorCount > 64) continue;
+                    int status = zesDeviceEnumTemperatureSensors(devices[j], ref sensorCount, null);
+                    if (status == 0 && sensorCount == 0) continue;
+                    keepLoaded = true;
+                    if (status != 0 || sensorCount > 64) continue;
                     IntPtr[] sensors = new IntPtr[sensorCount];
                     if (zesDeviceEnumTemperatureSensors(devices[j], ref sensorCount, sensors) != 0) continue;
                     for (int i = 0; i < Math.Min((int)sensorCount, sensors.Length); ++i)
@@ -638,7 +657,23 @@ namespace TaskbarMonitor.Sensors
 
         private static void SysmanGpu(ref double gpu, ref int source)
         {
-            Offer(SysmanTemperature(), 6, false, ref gpu, ref source);
+            // P/Invoke pins the entire compute driver even on GPUs with zero temperature sensors.
+            if (sysmanLibrary == IntPtr.Zero && DateTime.UtcNow < nextSysmanProbe) return;
+            bool keepLoaded = false;
+            try
+            {
+                if (sysmanLibrary == IntPtr.Zero)
+                {
+                    nextSysmanProbe = DateTime.MaxValue;
+                    sysmanLibrary = LoadLibraryExW("ze_loader.dll", IntPtr.Zero, 0x800); // LOAD_LIBRARY_SEARCH_SYSTEM32
+                    if (sysmanLibrary == IntPtr.Zero) return;
+                    var init = SysmanExport<SysmanInit>("zesInit");
+                    if (init == null || init(0) != 0) return;
+                }
+                nextSysmanProbe = DateTime.UtcNow.AddMinutes(5);
+                Offer(SysmanTemperature(ref keepLoaded), 6, false, ref gpu, ref source);
+            }
+            finally { if (!keepLoaded) CloseSysman(); }
         }
 
         private static void NvmlGpu(ref double gpu, ref int source)
@@ -711,8 +746,8 @@ namespace TaskbarMonitor.Sensors
             }
             nvmlReady = false;
             nvmlAttempted = false;
-            sysmanReady = false;
-            sysmanAttempted = false;
+            CloseSysman();
+            nextSysmanProbe = DateTime.MinValue;
         }
 
         internal static void SelfCheck()

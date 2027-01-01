@@ -14,6 +14,8 @@ public:
     void Reset() { count = 0; }
 
     void Add(const wchar_t* instance, double usage) {
+        // One valid counter distinguishes idle from unavailable. Further zeros cannot change the maximum.
+        if (count && usage == 0.0) return;
         if (!instance || !std::isfinite(usage) || usage < 0.0) return;
         std::wstring_view name(instance);
         size_t gpu = name.find(L"luid_");
