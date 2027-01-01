@@ -14,14 +14,70 @@
 #include "Elevation.h"
 #include "WindowsUI.h"
 
+#include <vector>
+#include <cstring>
+
 HWND g_hWnd = NULL;
 static HWND g_hHostWnd = NULL;
 static bool g_initialized = false;
 static bool g_deferredTemperatureChoice = false;
 static SensorAccessRequest g_sensorAccessRequest = SensorAccessRequest::None;
 static WheelDeltaAccumulator g_wheelDelta;
+static HDC g_paintDc = NULL;
+static HBITMAP g_paintBitmap = NULL;
+static HGDIOBJ g_paintOldBitmap = NULL;
+static void* g_paintPixels = NULL;
+static SIZE g_paintSize = {};
+static std::vector<DWORD> g_lastPixels;
+static bool g_forcePresent = true;
+static HWND readingTip = nullptr;
+static int hovered = -1;
+static std::wstring tipText;
+
+static void UpdateReadingTip(HWND band, int id) {
+    TOOLINFOW tool{sizeof(tool)};
+    tool.hwnd = band;
+    tool.uId = 1;
+    tool.uFlags = TTF_TRACK | TTF_TRANSPARENT;
+    if (id < 0 || g_config.clickThrough || !g_config.appearance.tooltips || !IsWindowVisible(band)) {
+        if (readingTip) SendMessageW(readingTip,TTM_TRACKACTIVATE,FALSE,(LPARAM)&tool);
+        hovered = -1;
+        return;
+    }
+    auto text = ReadingDetails(id);
+    if (id == hovered && text == tipText) return;
+    tipText = text;
+    tool.lpszText = tipText.data();
+    if (!readingTip) {
+        readingTip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE,TOOLTIPS_CLASSW,nullptr,
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,0,0,0,0,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        if (!readingTip) return;
+        SendMessageW(readingTip,TTM_SETMAXTIPWIDTH,0,MulDiv(520,ui::WindowDpi(band),96));
+        SendMessageW(readingTip,TTM_ADDTOOLW,0,(LPARAM)&tool);
+    } else SendMessageW(readingTip,TTM_UPDATETIPTEXTW,0,(LPARAM)&tool);
+    if (hovered != id) {
+        POINT pt;
+        GetCursorPos(&pt);
+        SendMessageW(readingTip,TTM_TRACKPOSITION,0,MAKELPARAM(pt.x,pt.y+18));
+        SendMessageW(readingTip,TTM_TRACKACTIVATE,TRUE,(LPARAM)&tool);
+    }
+    hovered = id;
+}
 UINT g_uTaskbarCreatedMsg = 0;
 NOTIFYICONDATAW g_nid = { sizeof(NOTIFYICONDATAW) };
+
+static void ReleasePaintSurface() {
+    if (g_paintDc && g_paintOldBitmap) SelectObject(g_paintDc, g_paintOldBitmap);
+    if (g_paintBitmap) DeleteObject(g_paintBitmap);
+    if (g_paintDc) DeleteDC(g_paintDc);
+    g_paintDc = NULL;
+    g_paintBitmap = NULL;
+    g_paintOldBitmap = NULL;
+    g_paintPixels = NULL;
+    g_paintSize = {};
+    g_lastPixels.clear();
+    g_forcePresent = true;
+}
 
 static void AddTrayIcon() {
     if (Shell_NotifyIconW(NIM_ADD, &g_nid)) {
@@ -32,6 +88,26 @@ static void AddTrayIcon() {
 
 static void CreateMonitorWindow(HINSTANCE hInstance);
 static void RefreshTrayTooltip();
+static void SwitchProfile(HWND monitor, int index) {
+    const auto previous = g_config;
+    if (!ApplyProfileToConfig(g_config, index)) return;
+    if (!SaveConfig(monitor)) {
+        g_config = previous;
+        return;
+    }
+    RefreshProfileSettings();
+    SetTimer(monitor, TIMER_METRICS, g_config.refreshRateMs, NULL);
+    UpdateAllMetrics();
+    SyncWithTaskbar(monitor);
+    g_forcePresent = true;
+    InvalidateRect(monitor, nullptr, FALSE);
+}
+
+static void ReleaseHotkeys(HWND host) {
+    UnregisterHotKey(host, HOTKEY_TOGGLE_OVERLAY);
+    UnregisterHotKey(host, HOTKEY_CYCLE_PROFILE);
+}
+
 static void OpenUserSettings(HWND owner) {
     if (g_deferredTemperatureChoice) {
         g_deferredTemperatureChoice = false;
@@ -43,9 +119,11 @@ static void OpenUserSettings(HWND owner) {
     OpenSettingsWindow((HINSTANCE)GetWindowLongPtrW(owner, GWLP_HINSTANCE), owner);
 }
 
-static bool ApplyWheelInput(HWND hWnd, int wheelValue) {
+static bool ApplyWheelInput(HWND hWnd, UINT msg, WPARAM wParam) {
     const bool wasActive = ScrollOverlayActive();
-    int delta = g_wheelDelta.Consume(wheelValue, IsSideTaskbar(g_taskbarEdge));
+    // Windows reports wheel-down as negative and horizontal right as positive.
+    const bool vertical = msg == WM_MOUSEWHEEL || msg == WM_POINTERWHEEL;
+    int delta = g_wheelDelta.Consume(GET_WHEEL_DELTA_WPARAM(wParam), vertical || IsSideTaskbar(g_taskbarEdge));
     if (!delta || !ScrollOverlay(delta)) return false;
     if (!wasActive) SetTimer(hWnd, TIMER_SCROLL, 16, NULL);
     InvalidateRect(hWnd, NULL, FALSE);
@@ -96,11 +174,26 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         if (wParam == 4) CheckForUpdates();
         if (wParam == TIMER_ELEVATION) { PollElevatedRestart(hWnd); RefreshHardwareSensorStatus(); }
         return 0;
+    case WM_APPLY_HOTKEYS: {
+        ReleaseHotkeys(hWnd);
+        if (!wParam) return 0;
+        constexpr UINT mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+        if (RegisterHotKey(hWnd, HOTKEY_TOGGLE_OVERLAY, mods, 'M') &&
+            RegisterHotKey(hWnd, HOTKEY_CYCLE_PROFILE, mods, 'P')) return 0;
+        ReleaseHotkeys(hWnd);
+        MessageBoxW(g_hSettingsWnd, L"Windows couldn't register Ctrl+Alt+M and Ctrl+Alt+P. "
+                    L"Check for conflicting shortcuts and enable global hotkeys again.",
+                    L"TaskbarMonitor shortcuts", MB_OK | MB_ICONWARNING);
+        return 1;
+    }
+    case WM_HOTKEY:
+        if (g_hWnd) SendMessageW(g_hWnd, msg, wParam, lParam);
+        return 0;
     case WM_METRICS_READY:
         ReceiveActivity(g_nid);
         RefreshTrayTooltip();
         RefreshHardwareSensorStatus();
-        if (g_hWnd && IsWindow(g_hWnd)) InvalidateRect(g_hWnd, NULL, FALSE);
+        if (!g_overlayHidden && g_hWnd && IsWindow(g_hWnd)) InvalidateRect(g_hWnd, NULL, FALSE);
         if (g_sensorAccessRequest != SensorAccessRequest::None) {
             HardwareSensorStatus status = GetHardwareSensorStatus();
             bool missingCpu = g_config.useLibreHardware && g_config.showCPUTemp &&
@@ -123,6 +216,7 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
         if (g_hWnd) SendMessageW(g_hWnd, msg, wParam, lParam);
         return 0;
     case WM_DESTROY:
+        ReleaseHotkeys(hWnd);
         KillTimer(hWnd, 3);
         KillTimer(hWnd, TIMER_ELEVATION);
         CancelElevatedRestart();
@@ -139,13 +233,38 @@ static LRESULT CALLBACK HostWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM l
 
 static void RefreshTrayTooltip() {
     if (!g_hWnd) return;
-    swprintf(g_nid.szTip, _countof(g_nid.szTip), L"TaskbarMonitor | CPU %.0f%% | RAM %.0f%%",
-             g_metrics.cpuUsage, g_metrics.memUsage);
+    wchar_t tip[128];
+    if (g_config.showGPU && g_metrics.gpuUsage >= 0) {
+        swprintf_s(tip, L"TaskbarMonitor | CPU %.0f%% | GPU %.0f%% | RAM %.0f%%",
+                   g_metrics.cpuUsage, g_metrics.gpuUsage, g_metrics.memUsage);
+    } else {
+        swprintf_s(tip, L"TaskbarMonitor | CPU %.0f%% | RAM %.0f%%",
+                   g_metrics.cpuUsage, g_metrics.memUsage);
+    }
+    if (wcscmp(tip, g_nid.szTip) == 0) return;
+    wcscpy_s(g_nid.szTip, tip);
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
 LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_APPLY_HOTKEYS:
+        if (!wParam && g_overlayHidden) {
+            g_overlayHidden = false;
+            SyncWithTaskbar(hWnd);
+            InvalidateRect(hWnd, nullptr, FALSE);
+        }
+        return g_hHostWnd ? SendMessageW(g_hHostWnd, msg, wParam, 0) : 0;
+    case WM_HOTKEY:
+        if (!g_config.hotkeysEnabled) return 0;
+        if (wParam == HOTKEY_TOGGLE_OVERLAY) {
+            g_overlayHidden = !g_overlayHidden;
+            SyncWithTaskbar(hWnd);
+            if (!g_overlayHidden) InvalidateRect(hWnd, nullptr, FALSE);
+        } else if (wParam == HOTKEY_CYCLE_PROFILE) {
+            SwitchProfile(hWnd, (g_config.activeProfile + 1) % g_config.profiles.size());
+        }
+        return 0;
     case WM_REQUEST_ELEVATION:
         if (g_config.useLibreHardware) RequestElevatedRestart(g_hSettingsWnd, g_hHostWnd, wParam != 0);
         RefreshHardwareSensorStatus();
@@ -164,6 +283,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_initialized = true;
         }
         SetTimer(hWnd, TIMER_METRICS, g_config.refreshRateMs, NULL);
+        if (g_config.appearance.mode == Rotating) SetTimer(hWnd,TIMER_ROTATE,g_config.appearance.rotationSec*1000,nullptr);
         break;
     }
 
@@ -171,22 +291,43 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (g_config.clickThrough) return HTTRANSPARENT;
         return DefWindowProcW(hWnd, msg, wParam, lParam);
 
+    case WM_MOUSEMOVE: {
+        if (g_config.clickThrough || !g_config.appearance.tooltips) return 0;
+        int id = ReadingAt({short(LOWORD(lParam)),short(HIWORD(lParam))});
+        if (id != hovered) {
+            if (hovered >= 0) UpdateReadingTip(hWnd,-1);
+            TRACKMOUSEEVENT track{sizeof(track),TME_HOVER | TME_LEAVE,hWnd,400};
+            TrackMouseEvent(&track);
+        }
+        return 0;
+    }
+    case WM_MOUSEHOVER:
+        UpdateReadingTip(hWnd,ReadingAt({short(LOWORD(lParam)),short(HIWORD(lParam))}));
+        return 0;
+    case WM_MOUSELEAVE:
+    case WM_CANCELMODE:
+        UpdateReadingTip(hWnd,-1);
+        break;
+    case WM_SHOWWINDOW:
+        if (!wParam) UpdateReadingTip(hWnd,-1);
+        return DefWindowProcW(hWnd,msg,wParam,lParam);
     case WM_LBUTTONDBLCLK:
     case WM_LBUTTONDOWN:
+        UpdateReadingTip(hWnd,-1);
         if (!g_config.clickThrough) OpenUserSettings(hWnd);
         break;
 
     case WM_MOUSEWHEEL:
     case WM_MOUSEHWHEEL: {
         if (!(LOWORD(wParam) & MK_CONTROL))
-            ApplyWheelInput(hWnd, GET_WHEEL_DELTA_WPARAM(wParam));
+            ApplyWheelInput(hWnd, msg, wParam);
         return 0;
     }
 
     case WM_POINTERWHEEL:
     case WM_POINTERHWHEEL:
-        if (!(LOWORD(wParam) & MK_CONTROL))
-            ApplyWheelInput(hWnd, GET_WHEEL_DELTA_WPARAM(wParam));
+        if (!(GetKeyState(VK_CONTROL) & 0x8000))
+            ApplyWheelInput(hWnd, msg, wParam);
         return 0;
 
     case WM_TRAYICON: {
@@ -207,6 +348,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (cmd == ID_TRAY_REFRESH) {
                 UpdateThemeColors();
                 SyncWithTaskbar(hWnd);
+                g_forcePresent = true;
                 InvalidateRect(hWnd, NULL, FALSE);
             } else if (cmd == ID_TRAY_CLICKTHROUGH) {
                 g_config.clickThrough = !g_config.clickThrough;
@@ -216,8 +358,11 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     else exStyle &= ~WS_EX_TRANSPARENT;
                     SetWindowLongPtrW(hWnd, GWL_EXSTYLE, exStyle);
                 } else g_config.clickThrough = !g_config.clickThrough;
+            } else if (cmd >= ID_TRAY_PROFILE_BASE && cmd < ID_TRAY_PROFILE_BASE + 3) {
+                SwitchProfile(hWnd, int(cmd - ID_TRAY_PROFILE_BASE));
             } else if (cmd == ID_TRAY_EXIT) {
-                DestroyWindow(g_hHostWnd);
+                if (IsWindow(g_hSettingsWnd)) SendMessageW(g_hSettingsWnd, WM_CLOSE, 0, 0);
+                if (!IsWindow(g_hSettingsWnd)) DestroyWindow(g_hHostWnd);
             }
         } else if (event == WM_LBUTTONDBLCLK || event == NIN_KEYSELECT) {
             OpenUserSettings(hWnd);
@@ -231,18 +376,22 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DWMCOLORIZATIONCOLORCHANGED:
         UpdateThemeColors();
         SyncWithTaskbar(hWnd);
+        g_forcePresent = true;
         InvalidateRect(hWnd, NULL, FALSE);
         break;
 
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED:
     case WM_TASKBAR_SYNC:
+        g_forcePresent = true;
         SyncWithTaskbar(hWnd);
         break;
 
     case WM_TIMER:
         if (wParam == TIMER_METRICS) {
             UpdateAllMetrics();
+        } else if (wParam == TIMER_ROTATE) {
+            InvalidateRect(hWnd,nullptr,FALSE);
         } else if (wParam == TIMER_PLACEMENT) {
             TickTaskbarPlacement(hWnd);
         } else if (wParam == TIMER_SCROLL) {
@@ -251,42 +400,71 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         break;
 
+    case WM_STYLECHANGED:
+        // Toggling WS_EX_LAYERED discards the compositor's copy of the last frame.
+        if (int(wParam) == GWL_EXSTYLE && (reinterpret_cast<STYLESTRUCT*>(lParam)->styleNew & WS_EX_LAYERED)) {
+            g_forcePresent = true;
+            InvalidateRect(hWnd, nullptr, FALSE);
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(hWnd, &ps);
         RECT client = {};
         GetClientRect(hWnd, &client);
         SIZE size = {client.right, client.bottom};
-        HDC dc = CreateCompatibleDC(NULL);
-        BITMAPINFO info = {};
-        info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
-        void* pixels = NULL;
-        HBITMAP bitmap = dc && size.cx > 0 && size.cy > 0
-            ? CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, NULL, 0) : NULL;
-        if (bitmap) {
-            HGDIOBJ previous = SelectObject(dc, bitmap);
-            const bool hasReadings = RenderOverlay(hWnd, dc);
-            GdiFlush();
-            DWORD* pixel = static_cast<DWORD*>(pixels);
-            const size_t count = static_cast<size_t>(size.cx) * size.cy;
-            for (size_t i = 0; i < count; ++i)
-                pixel[i] = (pixel[i] & 0x00ffffff) == g_transparentKey
-                    ? (hasReadings ? 0x01000000 : 0) : pixel[i] | 0xff000000;
-            BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-            POINT origin = {};
-            UpdateLayeredWindow(hWnd, NULL, NULL, &size, dc, &origin, 0, &blend, ULW_ALPHA);
-            SelectObject(dc, previous);
-            DeleteObject(bitmap);
+        if (size.cx > 0 && size.cy > 0) {
+            if (!g_paintDc) g_paintDc = CreateCompatibleDC(NULL);
+            if (g_paintDc && (!g_paintBitmap || g_paintSize.cx != size.cx || g_paintSize.cy != size.cy)) {
+                if (g_paintOldBitmap) { SelectObject(g_paintDc, g_paintOldBitmap); g_paintOldBitmap = NULL; }
+                if (g_paintBitmap) { DeleteObject(g_paintBitmap); g_paintBitmap = NULL; }
+                BITMAPINFO info = {};
+                info.bmiHeader = {sizeof(BITMAPINFOHEADER), size.cx, -size.cy, 1, 32, BI_RGB};
+                g_paintPixels = NULL;
+                g_paintBitmap = CreateDIBSection(g_paintDc, &info, DIB_RGB_COLORS, &g_paintPixels, NULL, 0);
+                if (g_paintBitmap) {
+                    g_paintOldBitmap = SelectObject(g_paintDc, g_paintBitmap);
+                    g_paintSize = size;
+                } else {
+                    g_paintSize = {};
+                }
+                g_forcePresent = true;
+            }
+            if (g_paintBitmap && g_paintPixels) {
+                DWORD* pixel = static_cast<DWORD*>(g_paintPixels);
+                RenderOverlay(hWnd, g_paintDc, pixel, size.cx);
+                if (hovered >= 0) {
+                    POINT pt;
+                    GetCursorPos(&pt);
+                    ScreenToClient(hWnd,&pt);
+                    UpdateReadingTip(hWnd,PtInRect(&client,pt) ? ReadingAt(pt) : -1);
+                }
+                const size_t count = static_cast<size_t>(size.cx) * size.cy;
+                const size_t bytes = count * sizeof(DWORD);
+                bool changed = g_forcePresent || g_lastPixels.size() != count ||
+                               memcmp(g_lastPixels.data(), pixel, bytes) != 0;
+                if (changed) {
+                    if (g_lastPixels.size() != count) g_lastPixels.resize(count);
+                    memcpy(g_lastPixels.data(), pixel, bytes);
+                    BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                    POINT origin = {};
+                    g_forcePresent = !UpdateLayeredWindow(hWnd, NULL, NULL, &size, g_paintDc, &origin, 0, &blend, ULW_ALPHA);
+                }
+            }
         }
-        if (dc) DeleteDC(dc);
         EndPaint(hWnd, &ps);
         return 0;
     }
 
     case WM_DESTROY:
+        if (readingTip) DestroyWindow(readingTip);
+        readingTip = nullptr;
+        hovered = -1;
+        KillTimer(hWnd,TIMER_ROTATE);
         KillTimer(hWnd, TIMER_METRICS);
         KillTimer(hWnd, TIMER_PLACEMENT);
         KillTimer(hWnd, TIMER_SCROLL);
+        ReleasePaintSurface();
         CleanupTaskbarHooks();
         if (g_hWnd == hWnd) g_hWnd = NULL;
         break;
@@ -411,6 +589,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int) {
     AddTrayIcon();
 
     RefreshTrayTooltip();
+    if (g_config.hotkeysEnabled && SendMessageW(g_hHostWnd, WM_APPLY_HOTKEYS, TRUE, 0)) {
+        g_config.hotkeysEnabled = false;
+        SaveConfig(g_hHostWnd);
+    }
 
     CheckForUpdates();
     SetTimer(g_hHostWnd, 4, 24 * 60 * 60 * 1000, NULL);

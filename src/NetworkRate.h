@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
-#include <unordered_map>
 #include <utility>
+#include <vector>
 #include <cmath>
 #include <cwchar>
 
@@ -28,8 +28,9 @@ struct NetworkCounters {
 // a baseline instead of reporting all traffic since boot as a one-second burst.
 class NetworkRate {
 public:
-    using Snapshot = std::unordered_map<std::uint64_t, NetworkCounters>;
+    using Snapshot = std::vector<std::pair<std::uint64_t, NetworkCounters>>;
     double download = 0, upload = 0;
+    std::uint64_t received = 0, sent = 0;
 
     void Reset() {
         previous.clear();
@@ -37,22 +38,26 @@ public:
         download = upload = 0;
     }
 
-    void Sample(Snapshot current, std::uint64_t now) {
+    void Sample(const Snapshot& current, std::uint64_t now) {
         if (ready && now >= sampledAt && now - sampledAt < 100) return;
         download = upload = 0;
         if (ready && now > sampledAt) {
             double seconds = (now - sampledAt) / 1000.0;
             for (const auto& entry : current) {
-                auto old = previous.find(entry.first);
-                if (old == previous.end()) continue;
-                const auto& counters = entry.second;
-                // A reset in either direction invalidates this adapter's interval.
-                if (counters.received < old->second.received || counters.sent < old->second.sent) continue;
-                download += (counters.received - old->second.received) / seconds;
-                upload += (counters.sent - old->second.sent) / seconds;
+                for (const auto& old : previous) {
+                    if (old.first != entry.first) continue;
+                    const auto& counters = entry.second;
+                    // A reset in either direction invalidates this adapter's interval.
+                    if (counters.received < old.second.received || counters.sent < old.second.sent) break;
+                    received += counters.received - old.second.received;
+                    sent += counters.sent - old.second.sent;
+                    download += (counters.received - old.second.received) / seconds;
+                    upload += (counters.sent - old.second.sent) / seconds;
+                    break;
+                }
             }
         }
-        previous = std::move(current);
+        previous.assign(current.begin(), current.end());
         sampledAt = now;
         ready = true;
     }

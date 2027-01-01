@@ -50,6 +50,7 @@
 #define TIMER_PLACEMENT 2
 #define TIMER_ELEVATION 5
 #define TIMER_SCROLL 6
+#define TIMER_ROTATE 7
 #define WM_TRAYICON (WM_USER + 1)
 #define WM_TASKBAR_SYNC (WM_APP + 1)
 #define WM_METRICS_READY (WM_APP + 2)
@@ -60,6 +61,12 @@
 #define ID_TRAY_TASKMGR      202
 #define ID_TRAY_REFRESH      203
 #define ID_TRAY_CLICKTHROUGH 204
+#define ID_TRAY_PROFILES     205
+#define ID_TRAY_PROFILE_BASE 210
+
+#define HOTKEY_TOGGLE_OVERLAY 1
+#define HOTKEY_CYCLE_PROFILE  2
+#define WM_APPLY_HOTKEYS     (WM_APP + 7)
 
 // GUI Settings Control IDs
 #define IDC_TABCONTROL       1000
@@ -112,5 +119,14 @@
 #define IDC_ALERT_GPU        1061
 #define IDC_ALERT_CPU_TEMP   1062
 #define IDC_ALERT_GPU_TEMP   1063
+#define IDC_ALERT_RAM        1064
 #define IDC_DISPLAY          1065
+#define IDC_ALERT_DISK_FREE  1066
+#define IDC_ALERT_BATTERY    1070
+#define IDC_ALERT_COOLDOWN   1071
+#define IDC_COMBO_NETADAPTER 1074
+#define IDC_PROFILE_NAME     1075
+#define IDC_COMBO_PRESET     1076
+#define IDC_CHK_THEME_UI     1077
+#define IDC_CHK_HOTKEYS      1078
 #define IDC_TILE             1300

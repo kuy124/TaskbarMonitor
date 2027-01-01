@@ -58,7 +58,7 @@ $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeD
 if (!(Test-Path -LiteralPath $compiler)) { throw '.NET Framework C# compiler is required' }
 $bridge = Join-Path $output 'TaskbarMonitor.Sensors.dll'
 & $compiler /nologo /optimize+ /target:library "/out:$bridge" /reference:System.dll /reference:System.Management.dll `
-    "/reference:$(Join-Path $output 'LibreHardwareMonitorLib.dll')" "/resource:$gtModule,TaskbarMonitor.Sensors.IntelMCHBAR.bin" `
+    "/reference:$(Join-Path $output 'LibreHardwareMonitorLib.dll')" "/reference:$(Join-Path $output 'DiskInfoToolkit.dll')" "/resource:$gtModule,TaskbarMonitor.Sensors.IntelMCHBAR.bin" `
     (Join-Path $root 'src\SensorBridge.cs') (Join-Path $root 'src\HardwareEngine.cs') `
     (Join-Path $root 'src\IntelGtTemperature.cs') (Join-Path $root 'src\AmdAdlxTemperature.cs') `
     (Join-Path $root 'src\AdditionalSensors.cs')

@@ -67,6 +67,13 @@ int main() {
     TickTaskbarPlacement(monitor);
     assert(IsAttachedToTaskbar(monitor, taskbar));
     assert(IsWindowVisible(monitor));
+    g_config.hotkeysEnabled = true;
+    SendMessageW(monitor, WM_HOTKEY, HOTKEY_TOGGLE_OVERLAY, MAKELPARAM(MOD_CONTROL | MOD_ALT, 'M'));
+    TickTaskbarPlacement(monitor);
+    assert(!IsWindowVisible(monitor));
+    SendMessageW(monitor, WM_HOTKEY, HOTKEY_TOGGLE_OVERLAY, MAKELPARAM(MOD_CONTROL | MOD_ALT, 'M'));
+    assert(IsWindowVisible(monitor));
+    g_config.hotkeysEnabled = false;
     assert(SetWindowPos(monitor, NULL, 0, 0, 40, g_monitorHeight,
                         SWP_NOZORDER | SWP_NOACTIVATE));
     InvalidateRect(monitor, NULL, FALSE);
@@ -75,6 +82,19 @@ int main() {
     assert(ClientToScreen(monitor, &gap));
     assert(WindowFromPoint(gap) == monitor);
     assert(g_curWidth > 40);
+    RECT viewport;
+    GetClientRect(monitor,&viewport);
+    POINT reading{};
+    for (; reading.y < viewport.bottom; ++reading.y) {
+        for (reading.x=0; reading.x<viewport.right; ++reading.x) if (ReadingAt(reading) >= 0) break;
+        if (reading.x < viewport.right) break;
+    }
+    assert(ReadingAt(reading) >= 0);
+    SendMessageW(monitor,WM_MOUSEHOVER,0,MAKELPARAM(reading.x,reading.y));
+    HWND tooltip = FindWindowW(TOOLTIPS_CLASSW,nullptr);
+    assert(tooltip && IsWindowVisible(tooltip));
+    SendMessageW(monitor,WM_MOUSELEAVE,0,0);
+    assert(!IsWindowVisible(tooltip));
     LPARAM point = MAKELPARAM(gap.x, gap.y);
     SendMessageW(monitor, WM_MOUSEHWHEEL, MAKEWPARAM(MK_CONTROL, 120), point);
     assert(!ScrollOverlayActive());
@@ -85,6 +105,41 @@ int main() {
     assert(!ScrollOverlayActive());
     g_config.clickThrough = false;
     SetWindowLongPtrW(monitor, GWL_EXSTYLE, exStyle);
+    BYTE keys[256];
+    assert(GetKeyboardState(keys));
+    const BYTE control = keys[VK_CONTROL];
+    keys[VK_CONTROL] = 0x80;
+    assert(SetKeyboardState(keys));
+    SendMessageW(monitor, WM_POINTERWHEEL, MAKEWPARAM(1, 120), point);
+    assert(!ScrollOverlayActive());
+    keys[VK_CONTROL] = 0;
+    assert(SetKeyboardState(keys));
+    auto resetScroll = [&] {
+        assert(SetWindowPos(monitor, NULL, 0, 0, g_curWidth, g_monitorHeight, SWP_NOZORDER | SWP_NOACTIVATE));
+        assert(UpdateWindow(monitor) && !ScrollOverlayActive());
+        assert(SetWindowPos(monitor, NULL, 0, 0, 40, g_monitorHeight, SWP_NOZORDER | SWP_NOACTIVATE));
+        InvalidateRect(monitor, NULL, FALSE);
+        assert(UpdateWindow(monitor));
+    };
+    const auto originalEdge = g_taskbarEdge;
+    for (auto edge : {TaskbarEdge::Bottom, TaskbarEdge::Top}) {
+        g_taskbarEdge = edge;
+        for (UINT message : {WM_MOUSEWHEEL, WM_POINTERWHEEL}) {
+            // At the left edge, only wheel-down can reveal more readings.
+            WORD flags = message == WM_POINTERWHEEL ? 1 : 0;
+            SendMessageW(monitor, message, MAKEWPARAM(flags, WHEEL_DELTA), point);
+            assert(!ScrollOverlayActive());
+            SendMessageW(monitor, message, MAKEWPARAM(flags, -WHEEL_DELTA), point);
+            assert(ScrollOverlayActive());
+            resetScroll();
+        }
+    }
+    g_taskbarEdge = originalEdge;
+    SendMessageW(monitor, WM_POINTERHWHEEL, MAKEWPARAM(8, 120), point);
+    assert(ScrollOverlayActive());
+    keys[VK_CONTROL] = control;
+    assert(SetKeyboardState(keys));
+    resetScroll();
     SendMessageW(monitor, WM_MOUSEHWHEEL, MAKEWPARAM(0, 3), point);
     assert(ScrollOverlayActive());
 
@@ -220,7 +275,9 @@ int main() {
 
     CleanupTaskbarHooks();
     ShutdownTaskbarHooks();
+    SetWindowLongPtrW(monitor,GWLP_WNDPROC,reinterpret_cast<LONG_PTR>(WndProc));
     DestroyWindow(monitor);
+    assert(!IsWindow(tooltip));
     DestroyWindow(taskbar);
     assert(SetThreadDesktop(original));
     assert(CloseDesktop(desktop));

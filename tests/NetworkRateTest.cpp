@@ -18,6 +18,7 @@ int main() {
     rate.Sample({{1, {16000, 21500}}}, 5000);
     assert(rate.upload == 0 && rate.download == 0);
     // Reset, removal and reconnect establish new baselines.
+    assert(rate.received == 6000 && rate.sent == 1500);
     rate.Sample({{1, {0, 22000}}}, 6000);
     assert(rate.upload == 0 && rate.download == 0);
     rate.Sample({}, 7000);

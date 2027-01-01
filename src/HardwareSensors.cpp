@@ -226,6 +226,18 @@ HardwareSensorStatus ReadHardwareTemperatures() {
     return result;
 }
 
+HardwareReadings ReadHardwareDetails(bool storage, bool battery) {
+    HardwareReadings h;
+    DWORD value;
+    if (FAILED(StartRuntime()) || FAILED(Call(L"Details",storage ? (battery ? L"SB" : L"S") : (battery ? L"B" : L""),value))) return h;
+    wchar_t index[] = L"0";
+    for (auto* field : {&h.vram,&h.vramTotal,&h.gpuClock,&h.cpuPower,&h.gpuPower,&h.fan,&h.ssdTemp,&h.discharge,&h.health}) {
+        if (SUCCEEDED(Call(L"Detail",index,value)) && value <= INT_MAX) *field = value / 1000.0;
+        ++index[0];
+    }
+    return h;
+}
+
 HRESULT InstallCpuSensorDriver() {
     if (!IsUserAnAdmin()) return HRESULT_FROM_WIN32(ERROR_ELEVATION_REQUIRED);
     HMODULE module = GetModuleHandleW(NULL);

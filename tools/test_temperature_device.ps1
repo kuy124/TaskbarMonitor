@@ -1,6 +1,6 @@
 param(
-    [string]$SensorDirectory = "$PSScriptRoot/../build-compat/sensors",
-    [string]$OutputPath = "$PSScriptRoot/../build-compat/temperature-device.txt",
+    [string]$SensorDirectory = "$PSScriptRoot/../build/sensors",
+    [string]$OutputPath = "$PSScriptRoot/../build/temperature-device.txt",
     [switch]$RequireDirectCpu,
     [switch]$RequireDirectGpu
 )

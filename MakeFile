@@ -1,7 +1,7 @@
 CXX = g++
 RC = windres
 CXXFLAGS = -O3 -mwindows -municode -Wall -Wextra -std=c++17 -Isrc
-LDFLAGS = -static -liphlpapi -lgdi32 -lgdiplus -ldwmapi -lpdh -lpsapi -lshell32 -lcomctl32 -lcomdlg32 -lole32 -loleaut32 -luiautomationcore -luuid -lwbemuuid
+LDFLAGS = -static -ld2d1 -ldwrite -liphlpapi -lwlanapi -lgdi32 -lgdiplus -ldwmapi -lpdh -lpsapi -lshell32 -lcomctl32 -lcomdlg32 -lole32 -loleaut32 -luiautomationcore -luuid -lwbemuuid
 
 SRCS = src/Config.cpp \
        src/Theme.cpp \
@@ -18,24 +18,27 @@ SRCS = src/Config.cpp \
        src/Updater.cpp \
        src/Elevation.cpp
 
-OBJS = $(SRCS:.cpp=.o) src/TaskbarMonitor.res.o
-TARGET = TaskbarMonitor.exe
+OBJS = $(SRCS:src/%.cpp=build/%.o) build/TaskbarMonitor.res.o
+TARGET = build/TaskbarMonitor.exe
 
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
 	$(CXX) $(OBJS) -o $@ $(CXXFLAGS) $(LDFLAGS)
 
-build/sensors/EmbeddedSensors.rc: src/SensorBridge.cs src/HardwareEngine.cs src/IntelGtTemperature.cs src/AmdAdlxTemperature.cs src/AdditionalSensors.cs tools/build_sensors.ps1
+build:
+	mkdir build
+
+build/sensors/EmbeddedSensors.rc: src/SensorBridge.cs src/HardwareEngine.cs src/IntelGtTemperature.cs src/AmdAdlxTemperature.cs src/AdditionalSensors.cs tools/build_sensors.ps1 | build
 	powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_sensors.ps1 -Output build/sensors
 
-src/TaskbarMonitor.res.o: src/TaskbarMonitor.rc src/TaskbarMonitor.manifest src/TaskbarMonitor.ico src/Resource.h src/Updater.ps1 src/SensorResources.rc build/sensors/EmbeddedSensors.rc
+build/TaskbarMonitor.res.o: src/TaskbarMonitor.rc src/TaskbarMonitor.manifest src/TaskbarMonitor.ico src/Resource.h src/Updater.ps1 src/SensorResources.rc build/sensors/EmbeddedSensors.rc
 	$(RC) -I build/sensors -i src/TaskbarMonitor.rc -o $@
 
-%.o: %.cpp
+build/%.o: src/%.cpp | build
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
-	rm -f src/*.o src/*.res.o $(TARGET)
+	rm -f $(OBJS) $(TARGET)
 
 .PHONY: all clean

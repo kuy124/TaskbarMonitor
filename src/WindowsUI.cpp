@@ -127,17 +127,18 @@ void Style::SetTheme(HWND hwnd, int mode) {
         disabled = GetSysColor(COLOR_GRAYTEXT);
         dark = Luminance(window) < .18;
     } else {
-        window = dark ? RGB(32,32,32) : RGB(243,243,243);
-        card = dark ? RGB(43,43,43) : RGB(251,251,251);
+        for (auto& c : chartColors) c = 0;
+        window = dark ? RGB(32,32,32) : RGB(228,231,235);
+        card = dark ? RGB(43,43,43) : RGB(248,249,250);
         control = dark ? RGB(55,55,55) : RGB(255,255,255);
-        edge = dark ? RGB(65,65,65) : RGB(222,222,222);
-        stroke = dark ? RGB(162,162,162) : RGB(118,118,118);
-        text = dark ? RGB(255,255,255) : RGB(26,26,26);
-        secondary = dark ? RGB(205,205,205) : RGB(91,91,91);
-        disabled = dark ? RGB(155,155,155) : RGB(112,112,112);
-        hover = dark ? RGB(49,49,49) : RGB(237,237,237);
-        selected = dark ? RGB(58,58,58) : RGB(228,228,228);
-        accent = dark ? RGB(96,205,255) : RGB(0,95,184);
+        edge = dark ? RGB(65,65,65) : RGB(180,185,193);
+        stroke = dark ? RGB(162,162,162) : RGB(92,98,107);
+        text = dark ? RGB(255,255,255) : RGB(17,19,24);
+        secondary = dark ? RGB(205,205,205) : RGB(68,74,84);
+        disabled = dark ? RGB(155,155,155) : RGB(102,108,118);
+        hover = dark ? RGB(49,49,49) : RGB(218,222,228);
+        selected = dark ? RGB(58,58,58) : RGB(205,212,222);
+        accent = dark ? RGB(96,205,255) : RGB(0,82,163);
         // Windows stores the accent ramp from lightest to darkest. Use a shade
         // that stays legible against the check marks and primary button text.
         DWORD palette[8];
@@ -157,6 +158,58 @@ void Style::SetTheme(HWND hwnd, int mode) {
     if (!hwnd) return;
     BOOL immersive = dark;
     DWORD round = 2, backdrop = highContrast ? 1 : 2; // DWMSBT_NONE or DWMSBT_MAINWINDOW (Mica)
+    DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &immersive, sizeof(immersive));
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round, sizeof(round));
+    DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop));
+    RedrawWindow(hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+}
+
+void Style::ApplyCustomPalette(HWND hwnd, COLORREF background, COLORREF label, COLORREF value,
+                               COLORREF upload, COLORREF download, COLORREF divider, COLORREF accentColor) {
+    if (highContrast) return;
+    auto mix = [](COLORREF a, COLORREF b, int t) {
+        auto ch = [t](int x, int y) { return (x * (100 - t) + y * t) / 100; };
+        return RGB(ch(GetRValue(a), GetRValue(b)), ch(GetGValue(a), GetGValue(b)), ch(GetBValue(a), GetBValue(b)));
+    };
+    // Custom swatches can be identical. Adjust the UI copy, keeping the user's colors intact.
+    dark = Luminance(background) < .179;
+    const COLORREF ink = dark ? RGB(255,255,255) : RGB(0,0,0);
+    auto readable = [&](COLORREF c, COLORREF surface, double minimum) {
+        double base = Luminance(surface) + .05;
+        for (int t = 0; t < 100; t += 5) {
+            COLORREF candidate = mix(c, ink, t);
+            double ratio = (Luminance(candidate) + .05) / base;
+            if (dark ? ratio >= minimum : ratio <= 1 / minimum) return candidate;
+        }
+        return ink;
+    };
+    window = background;
+    auto surface = [&](COLORREF base, COLORREF tint, int amount) {
+        COLORREF result = mix(base, tint, amount);
+        double level = Luminance(result);
+        return (dark ? level <= .18 : level >= .18) ? result : background;
+    };
+    card = surface(background, ink, dark ? 6 : 3);
+    control = surface(background, ink, dark ? 11 : 1);
+    hover = surface(card, ink, 7);
+    selected = surface(card, accentColor, dark ? 18 : 14);
+    COLORREF worst = window;
+    for (auto c : {card, control, hover, selected})
+        if (dark ? Luminance(c) > Luminance(worst) : Luminance(c) < Luminance(worst)) worst = c;
+    text = readable(value, worst, 4.5);
+    secondary = readable(label, worst, 4.5);
+    disabled = readable(mix(label, background, 40), card, 4.5);
+    edge = readable(divider, control, 3);
+    stroke = readable(mix(label, background, 15), worst, 3);
+    accent = readable(accentColor, worst, 3);
+    onAccent = Luminance(accent) > .179 ? RGB(0,0,0) : RGB(255,255,255);
+    chartColors[0] = chartColors[4] = readable(download, card, 3);
+    chartColors[1] = accent;
+    chartColors[2] = chartColors[5] = readable(upload, card, 3);
+    chartColors[3] = readable(mix(upload, accentColor, 50), card, 3);
+    if (!hwnd) return;
+    BOOL immersive = dark;
+    DWORD round = 2, backdrop = 1; // Disable Mica so the tinted window background shows through.
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &immersive, sizeof(immersive));
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round, sizeof(round));
     DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &backdrop, sizeof(backdrop));
@@ -349,7 +402,7 @@ void RefreshTrayHeader() {
 static LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
     auto& popup = *reinterpret_cast<TrayPopup*>(data);
     const Style& style = popup.style;
-    if (msg == WM_ENTERIDLE && wp == MSGF_MENU) popup.window = (HWND)lp;
+    if (msg == WM_ENTERIDLE && wp == MSGF_MENU && !popup.window) popup.window = (HWND)lp;
     if (msg == WM_MEASUREITEM && !wp) {
         auto& measure = *reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
         measure.itemWidth = style.px(320);
@@ -375,7 +428,9 @@ static LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT
         if (draw.itemState & ODS_SELECTED) Box(draw.hDC, r, style.px(4), style.selected);
         Text(draw.hDC, {r.left, r.top, r.left + style.px(38), r.bottom}, style.icons, style.text, item.icon, DT_CENTER);
         r.left += style.px(40);
-        Text(draw.hDC, r, draw.itemState & ODS_DEFAULT ? style.strong : style.body, style.text, item.label);
+        RECT label = r;
+        if (draw.itemState & ODS_CHECKED) label.right -= style.px(38);
+        Text(draw.hDC, label, draw.itemState & ODS_DEFAULT ? style.strong : style.body, style.text, item.label);
         if (draw.itemState & ODS_CHECKED) {
             r.right -= style.px(12);
             Text(draw.hDC, r, style.icons, style.accent, L"\xe73e", DT_RIGHT);
@@ -385,11 +440,23 @@ static LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-UINT TrackTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool clickThrough, DrawMenuHeader drawHeader) {
+UINT TrackTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool clickThrough, DrawMenuHeader drawHeader,
+                   const TrayOptions* options) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
+    const bool hasProfiles = options && options->profileNames[0];
+    HMENU profilesMenu = hasProfiles ? CreatePopupMenu() : nullptr;
+    TrayItem profileItems[3]{};
+    if (hasProfiles) {
+        for (int i = 0; i < 3; ++i) {
+            profileItems[i].id = ID_TRAY_PROFILE_BASE + i;
+            profileItems[i].icon = L"\xe8fd";
+            wcscpy_s(profileItems[i].label, options->profileNames[i] ? options->profileNames[i] : L"");
+        }
+    }
     TrayItem items[] = {
         {{}, ID_TRAY_SETTINGS, L"\xe713", L"Settings"},
+        {{}, ID_TRAY_PROFILES, L"\xe8fd", L"Profiles"},
         {{}, ID_TRAY_TASKMGR, L"\xe9d9", L"Task Manager"},
         {{}, ID_TRAY_REFRESH, L"\xe72c", L"Refresh theme"},
         {{}, ID_TRAY_CLICKTHROUGH, L"\xe962", L"Click-through mode"},
@@ -399,6 +466,10 @@ UINT TrackTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool click
     TrayPopup popup{{}, drawHeader};
     auto& style = popup.style;
     style.SetTheme(nullptr, mode);
+    if (options && options->customPalette) {
+        style.ApplyCustomPalette(nullptr, options->bg, options->label, options->value,
+                                 options->upload, options->download, options->divider, options->accent);
+    }
     bool header = SetWindowSubclass(owner, MenuProc, 1, (DWORD_PTR)&popup);
     bool custom = header && !style.highContrast;
     HBRUSH background = nullptr;
@@ -407,7 +478,7 @@ UINT TrackTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool click
         MONITORINFO monitor{sizeof(monitor)};
         if (GetMonitorInfoW(MonitorFromRect(&icon, MONITOR_DEFAULTTONEAREST), &monitor)) {
             auto& work = monitor.rcWork;
-            dpi = std::min({dpi, UINT(MulDiv(work.bottom-work.top, 96, 446)), UINT(MulDiv(work.right-work.left, 96, 356))});
+            dpi = std::min({dpi, UINT(MulDiv(work.bottom-work.top, 96, 480)), UINT(MulDiv(work.right-work.left, 96, 356))});
         }
         style.SetDpi(nullptr, dpi, 20);
         AppendMenuW(menu, MF_OWNERDRAW | MF_SEPARATOR, 0, nullptr);
@@ -417,13 +488,33 @@ UINT TrackTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool click
         background = CreateSolidBrush(style.card);
         MENUINFO info = {sizeof(info), MIM_BACKGROUND, 0, 0, background};
         SetMenuInfo(menu, &info);
+        if (profilesMenu) SetMenuInfo(profilesMenu, &info);
+    }
+    if (profilesMenu) {
+        for (int i = 0; i < 3; ++i) {
+            auto& pi = profileItems[i];
+            pi.accessible = {MSAA_MENU_SIG, (DWORD)wcslen(pi.label), pi.label};
+            MENUITEMINFOW info = {sizeof(info)};
+            info.fMask = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_DATA;
+            info.wID = pi.id;
+            info.fType = MFT_STRING | (custom ? MFT_OWNERDRAW : 0);
+            if (options->activeProfile == i) info.fState = MFS_CHECKED;
+            info.dwTypeData = pi.label;
+            info.dwItemData = (ULONG_PTR)&pi;
+            InsertMenuItemW(profilesMenu, -1, TRUE, &info);
+        }
     }
     for (auto& item : items) {
+        if (item.id == ID_TRAY_PROFILES && !profilesMenu) continue;
         item.accessible = {MSAA_MENU_SIG, (DWORD)wcslen(item.label), item.label};
         MENUITEMINFOW info = {sizeof(info)};
         info.fMask = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_DATA;
         info.wID = item.id;
         info.fType = (item.id ? MFT_STRING : MFT_SEPARATOR) | (custom ? MFT_OWNERDRAW : 0);
+        if (item.id == ID_TRAY_PROFILES && profilesMenu) {
+            info.fMask |= MIIM_SUBMENU;
+            info.hSubMenu = profilesMenu;
+        }
         if (item.id == ID_TRAY_CLICKTHROUGH && clickThrough) info.fState = MFS_CHECKED;
         info.dwTypeData = item.label;
         info.dwItemData = (ULONG_PTR)&item;
@@ -445,7 +536,7 @@ UINT TrackTrayMenu(HWND owner, RECT icon, TaskbarEdge edge, int mode, bool click
     PostMessageW(owner, WM_NULL, 0, 0);
     activePopup = nullptr;
     if (header) RemoveWindowSubclass(owner, MenuProc, 1);
-    DestroyMenu(menu);
+    DestroyMenu(menu); // Also destroys attached profilesMenu submenu.
     if (background) DeleteObject(background);
     style.ClearFonts();
     return command;

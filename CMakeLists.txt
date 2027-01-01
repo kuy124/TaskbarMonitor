@@ -33,6 +33,7 @@ set(SOURCES
     src/HardwareSensors.cpp
     src/Metrics.cpp
     src/Renderer.h
+    src/Readings.h
     src/Renderer.cpp
     src/Activity.cpp
     src/TaskbarSync.h
@@ -62,7 +63,10 @@ add_dependencies(TaskbarMonitor SensorBundle)
 target_include_directories(TaskbarMonitor PRIVATE src)
 
 target_link_libraries(TaskbarMonitor PRIVATE
+    d2d1
+    dwrite
     iphlpapi
+    wlanapi
     gdi32
     gdiplus
     dwmapi
@@ -125,7 +129,7 @@ if (BUILD_TESTING)
         target_compile_options(TaskbarStartupTest PRIVATE -UNDEBUG)
     endif()
     add_test(NAME TaskbarStartupTest COMMAND TaskbarStartupTest)
-    add_executable(MetricsTest tests/MetricsTest.cpp src/HardwareSensors.cpp src/TaskbarMonitor.rc src/SettingsWindow.cpp src/StartupDialog.cpp src/License.cpp src/Theme.cpp src/WindowsUI.cpp src/Renderer.cpp src/Elevation.cpp)
+    add_executable(MetricsTest tests/MetricsTest.cpp src/HardwareSensors.cpp src/TaskbarMonitor.rc src/SettingsWindow.cpp src/StartupDialog.cpp src/License.cpp src/Theme.cpp src/WindowsUI.cpp src/Elevation.cpp)
     add_dependencies(MetricsTest SensorBundle)
     target_include_directories(MetricsTest PRIVATE src)
     target_link_libraries(MetricsTest PRIVATE ${TASKBAR_MONITOR_LIBRARIES})

@@ -20,6 +20,8 @@ namespace TaskbarMonitor.Sensors
             return 0;
         }
         public static int Read(string unused) { return Reader.Read(); }
+        public static int Details(string options) { return HardwareEngine.ReadDetails(options); }
+        public static int Detail(string index) { return HardwareEngine.Detail(int.Parse(index)); }
         public static int Sources(string unused) { return Reader.Sources(); }
         public static int Status(string unused) { return Reader.Status(); }
         public static int Close(string unused) { Reader.Close(); return 0; }

@@ -9,7 +9,7 @@ static constexpr ThemeColors dark = {
     RGB(79,79,79), RGB(205,205,205), RGB(255,255,255), RGB(108,203,144), RGB(96,205,255), RGB(32,32,32)
 };
 static constexpr ThemeColors light = {
-    RGB(206,206,206), RGB(91,91,91), RGB(26,26,26), RGB(15,108,53), RGB(0,95,184), RGB(243,243,243)
+    RGB(180,184,190), RGB(66,70,78), RGB(22,24,28), RGB(15,112,54), RGB(0,90,175), RGB(238,240,243)
 };
 ThemeColors g_theme = dark;
 
@@ -26,13 +26,13 @@ static COLORREF TaskbarBackground() {
     return isLight ? light.background : dark.background;
 }
 
-static COLORREF Readable(COLORREF color, double background) {
+COLORREF Readable(COLORREF color, double background) {
     // Keep the original hue as far as possible, even on an accent-colored taskbar.
     const int target = background > .179 ? 0 : 255;
     COLORREF result = color;
     for (int step = 1; step <= 10; ++step) {
         double ratio = (ui::Luminance(result) + .05) / (background + .05);
-        if (ratio >= 4.5 || ratio <= 1 / 4.5) break;
+        if (ratio >= 5.5 || ratio <= 1 / 5.5) break;
         auto blend = [=](int c) { return (c * (10 - step) + target * step) / 10; };
         result = RGB(blend(GetRValue(color)), blend(GetGValue(color)), blend(GetBValue(color)));
     }
@@ -59,8 +59,10 @@ ThemeColors ResolveTheme(const MonitorConfig& config, COLORREF& surface) {
 
     if (!config.transparentBg) surface = theme.background;
     double background = ui::Luminance(surface);
+    theme.luminance = background;
+    theme.warning = background > .179 ? RGB(196, 43, 28) : RGB(255, 138, 128);
     if (config.autoContrast) {
-        for (auto* color : {&theme.label, &theme.value, &theme.upload, &theme.download})
+        for (auto* color : {&theme.label, &theme.value, &theme.upload, &theme.download, &theme.warning})
             *color = Readable(*color, background);
         if (config.themeMode == THEME_CUSTOM) theme.divider = Readable(theme.divider, background);
     }
@@ -75,6 +77,6 @@ void UpdateThemeColors() {
     g_transparentKey = background > .179 ? RGB(254,254,254) : RGB(1,1,1);
     while (g_transparentKey == g_theme.background || g_transparentKey == g_theme.label ||
            g_transparentKey == g_theme.value || g_transparentKey == g_theme.upload ||
-           g_transparentKey == g_theme.download || g_transparentKey == g_theme.divider)
+           g_transparentKey == g_theme.download || g_transparentKey == g_theme.divider || g_transparentKey == g_theme.warning)
         g_transparentKey += background > .179 ? -1 : 1;
 }

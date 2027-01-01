@@ -8,8 +8,10 @@
 #include <mutex>
 #include <thread>
 #include <system_error>
+#include <icmpapi.h>
+#include <wlanapi.h>
 
-SystemMetrics g_metrics = { 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 100.0, false, false, false, false };
+SystemMetrics g_metrics = { 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, -1.0, -1.0, 0.0, 0.0, 100.0, false, false, false, false, -1.0, -1.0, -1.0, -1 };
 
 namespace sampling {
 // Only the worker touches these copies or the sensor handles below.
@@ -20,8 +22,19 @@ static FILETIME g_prevIdleTime = {0}, g_prevKernelTime = {0}, g_prevUserTime = {
 static PDH_HQUERY g_hPdhQuery = NULL;
 static PDH_HCOUNTER g_hGpuCounter = NULL;
 static PDH_HCOUNTER g_hDiskCounter = NULL;
+static PDH_HCOUNTER diskReadCounter = nullptr, diskWriteCounter = nullptr;
+static ULONGLONG lastDetails = 0, lastWireless = 0, lastPing = 0;
+static bool g_detailsRunning = false;
+static PDH_HCOUNTER g_hCpuFreqCounter = NULL;
+static PDH_HCOUNTER g_hCpuPerfCounter = NULL;
+static wchar_t g_diskDrive = 0;
+static ULONGLONG g_lastDiskRetry = 0;
+static std::vector<BYTE> g_gpuBuffer;
+static GpuUsage g_gpuUsage;
 
 static NetworkRate g_networkRate;
+static NetworkRate::Snapshot g_ifSnapshot;
+static wchar_t g_activeAdapter[128] = {};
 static bool g_pdhReady = false;
 static ULONGLONG g_lastSensorPoll = 0;
 static SensorTemperatures g_localTemperatures;
@@ -94,15 +107,84 @@ static ULONGLONG FileTimeToUint64(const FILETIME& ft) {
     return (((ULONGLONG)ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
 }
 
+static void FormatAdapterGuid(const GUID& guid, wchar_t* out, size_t count) {
+    swprintf_s(out, count, L"{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+               guid.Data1, guid.Data2, guid.Data3,
+               guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
+               guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
+}
+
+static bool IsIgnoredAdapter(const MIB_IF_ROW2* row) {
+    return row->Type == IF_TYPE_SOFTWARE_LOOPBACK ||
+           row->Type == IF_TYPE_TUNNEL ||
+           row->InterfaceAndOperStatusFlags.FilterInterface;
+}
+
+static void EnsureGpuCounter(bool need) {
+    if (!g_hPdhQuery) return;
+    if (need && !g_hGpuCounter) {
+        if (PdhAddEnglishCounterW(g_hPdhQuery, L"\\GPU Engine(*)\\Utilization Percentage", 0, &g_hGpuCounter) != ERROR_SUCCESS)
+            g_hGpuCounter = NULL;
+    } else if (!need && g_hGpuCounter) {
+        PdhRemoveCounter(g_hGpuCounter);
+        g_hGpuCounter = NULL;
+    }
+}
+
+static void EnsureDiskCounter(bool need, wchar_t drive, ULONGLONG now) {
+    if (!g_hPdhQuery) return;
+    const bool rates = g_config.Shown(Series::DiskRead) || g_config.Shown(Series::DiskWrite);
+    if (!rates || drive != g_diskDrive) {
+        for (auto* counter : {&diskReadCounter,&diskWriteCounter}) {
+            if (*counter) PdhRemoveCounter(*counter);
+            *counter = nullptr;
+        }
+    }
+    if (rates && !diskReadCounter && !diskWriteCounter) {
+        wchar_t path[72];
+        swprintf_s(path,L"\\LogicalDisk(%lc:)\\Disk Read Bytes/sec",drive);
+        PdhAddEnglishCounterW(g_hPdhQuery,path,0,&diskReadCounter);
+        swprintf_s(path,L"\\LogicalDisk(%lc:)\\Disk Write Bytes/sec",drive);
+        PdhAddEnglishCounterW(g_hPdhQuery,path,0,&diskWriteCounter);
+    }
+    if (!need) {
+        if (g_hDiskCounter) {
+            PdhRemoveCounter(g_hDiskCounter);
+            g_hDiskCounter = NULL;
+            g_diskDrive = 0;
+        }
+        return;
+    }
+    if (drive < L'A' || drive > L'Z') drive = L'C';
+    if (g_hDiskCounter && g_diskDrive == drive) return;
+    if (!g_hDiskCounter && g_diskDrive == drive && g_lastDiskRetry && now - g_lastDiskRetry < 5000) return;
+    if (g_hDiskCounter) {
+        PdhRemoveCounter(g_hDiskCounter);
+        g_hDiskCounter = NULL;
+    }
+    g_diskDrive = drive;
+    g_lastDiskRetry = now;
+    wchar_t path[64];
+    swprintf_s(path, L"\\LogicalDisk(%lc:)\\%% Disk Time", drive);
+    if (PdhAddEnglishCounterW(g_hPdhQuery, path, 0, &g_hDiskCounter) != ERROR_SUCCESS)
+        g_hDiskCounter = NULL;
+}
+
 void InitMetrics() {
+    lastDetails = lastWireless = lastPing = 0;
+    g_networkRate = {};
     g_prevIdleTime = g_prevKernelTime = g_prevUserTime = {};
-    g_networkRate.Reset();
+    g_activeAdapter[0] = L'\0';
+    g_diskDrive = 0;
     g_lastSensorPoll = 0;
+    g_lastDiskRetry = 0;
     g_localTemperatures = {};
     g_sensorStatus = {};
     if (PdhOpenQuery(NULL, 0, &g_hPdhQuery) == ERROR_SUCCESS) {
-        PdhAddEnglishCounterW(g_hPdhQuery, L"\\GPU Engine(*)\\Utilization Percentage", 0, &g_hGpuCounter);
-        PdhAddEnglishCounterW(g_hPdhQuery, L"\\PhysicalDisk(_Total)\\% Disk Time", 0, &g_hDiskCounter);
+        PdhAddEnglishCounterW(g_hPdhQuery, L"\\Processor Information(_Total)\\Processor Frequency", 0, &g_hCpuFreqCounter);
+        PdhAddEnglishCounterW(g_hPdhQuery, L"\\Processor Information(_Total)\\% Processor Performance", 0, &g_hCpuPerfCounter);
+        EnsureGpuCounter(g_config.showGPU || g_config.showGPUTemp);
+        EnsureDiskCounter(g_config.showDisk, g_config.targetDrive[0], GetTickCount64());
         PdhCollectQueryData(g_hPdhQuery);
     }
 }
@@ -181,7 +263,9 @@ void CleanupMetrics() {
     if (g_hPdhQuery) {
         PdhCloseQuery(g_hPdhQuery);
         g_hPdhQuery = NULL;
-        g_hGpuCounter = g_hDiskCounter = NULL;
+        g_hGpuCounter = g_hDiskCounter = g_hCpuFreqCounter = g_hCpuPerfCounter = NULL;
+        diskReadCounter = diskWriteCounter = nullptr;
+        g_diskDrive = 0;
     }
     CloseGpuTemperatureApis();
 }
@@ -261,39 +345,47 @@ void UpdateGPU() {
 
     g_metrics.gpuUsage = -1.0;
     if (g_pdhReady && g_hGpuCounter) {
-            DWORD bufferSize = 0, itemCount = 0;
-            PDH_STATUS status = PdhGetFormattedCounterArrayW(g_hGpuCounter, PDH_FMT_DOUBLE, &bufferSize, &itemCount, NULL);
-            if (static_cast<DWORD>(status) == PDH_MORE_DATA && bufferSize > 0) {
-                PDH_FMT_COUNTERVALUE_ITEM_W* pItems = (PDH_FMT_COUNTERVALUE_ITEM_W*)malloc(bufferSize);
-                if (pItems) {
-                    if (PdhGetFormattedCounterArrayW(g_hGpuCounter, PDH_FMT_DOUBLE, &bufferSize, &itemCount, pItems) == ERROR_SUCCESS) {
-                        GpuUsage usage;
-                        for (DWORD i = 0; i < itemCount; i++) {
-                            if (pItems[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA ||
-                                pItems[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA) {
-                                usage.Add(pItems[i].szName, pItems[i].FmtValue.doubleValue);
-                            }
-                        }
-                        g_metrics.gpuUsage = usage.Usage();
-                    }
-                    free(pItems);
+        DWORD bufferSize = static_cast<DWORD>(g_gpuBuffer.size()), itemCount = 0;
+        PDH_STATUS status = PdhGetFormattedCounterArrayW(
+            g_hGpuCounter, PDH_FMT_DOUBLE, &bufferSize, &itemCount,
+            g_gpuBuffer.empty() ? NULL : reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(g_gpuBuffer.data()));
+        if (static_cast<DWORD>(status) == PDH_MORE_DATA && bufferSize > 0) {
+            g_gpuBuffer.resize(bufferSize);
+            status = PdhGetFormattedCounterArrayW(
+                g_hGpuCounter, PDH_FMT_DOUBLE, &bufferSize, &itemCount,
+                reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(g_gpuBuffer.data()));
+        }
+        if (status == ERROR_SUCCESS && itemCount > 0) {
+            const auto* pItems = reinterpret_cast<const PDH_FMT_COUNTERVALUE_ITEM_W*>(g_gpuBuffer.data());
+            g_gpuUsage.Reset();
+            for (DWORD i = 0; i < itemCount; i++) {
+                if (pItems[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA ||
+                    pItems[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA) {
+                    g_gpuUsage.Add(pItems[i].szName, pItems[i].FmtValue.doubleValue);
                 }
             }
+            g_metrics.gpuUsage = g_gpuUsage.Usage();
+        }
     }
     UpdateGPUTemp();
 }
 
 void UpdateDisk() {
+    auto rate = [](PDH_HCOUNTER counter) {
+        PDH_FMT_COUNTERVALUE v{};
+        return g_pdhReady && counter && PdhGetFormattedCounterValue(counter,PDH_FMT_DOUBLE,nullptr,&v) == ERROR_SUCCESS &&
+            (v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA) ? v.doubleValue : -1.0;
+    };
+    g_metrics.diskRead = rate(diskReadCounter);
+    g_metrics.diskWrite = rate(diskWriteCounter);
     if (!g_config.showDisk) return;
 
     g_metrics.diskUsage = -1.0;
     if (g_pdhReady && g_hDiskCounter) {
         PDH_FMT_COUNTERVALUE cv;
         if (PdhGetFormattedCounterValue(g_hDiskCounter, PDH_FMT_DOUBLE, NULL, &cv) == ERROR_SUCCESS) {
-            if (cv.CStatus == PDH_CSTATUS_VALID_DATA) {
-                g_metrics.diskUsage = cv.doubleValue;
-                if (g_metrics.diskUsage > 100.0) g_metrics.diskUsage = 100.0;
-                if (g_metrics.diskUsage < 0.0)   g_metrics.diskUsage = 0.0;
+            if (cv.CStatus == PDH_CSTATUS_VALID_DATA || cv.CStatus == PDH_CSTATUS_NEW_DATA) {
+                g_metrics.diskUsage = std::clamp(cv.doubleValue, 0.0, 100.0);
             }
         }
     }
@@ -323,14 +415,24 @@ void UpdateCPU() {
         ULONGLONG totalIdle = idle - prevIdle;
 
         if (total > 0 && prevKernel != 0) {
-            g_metrics.cpuUsage = (double)(total - totalIdle) * 100.0 / total;
-            if (g_metrics.cpuUsage < 0.0)   g_metrics.cpuUsage = 0.0;
-            if (g_metrics.cpuUsage > 100.0) g_metrics.cpuUsage = 100.0;
+            g_metrics.cpuUsage = std::clamp((double)(total - totalIdle) * 100.0 / total, 0.0, 100.0);
         }
 
         g_prevIdleTime = idleTime;
         g_prevKernelTime = kernelTime;
         g_prevUserTime = userTime;
+    }
+
+    g_metrics.cpuClockGHz = -1.0;
+    if (g_pdhReady && g_hCpuFreqCounter && g_hCpuPerfCounter) {
+        PDH_FMT_COUNTERVALUE freq = {}, perf = {};
+        if (PdhGetFormattedCounterValue(g_hCpuFreqCounter, PDH_FMT_DOUBLE, NULL, &freq) == ERROR_SUCCESS &&
+            PdhGetFormattedCounterValue(g_hCpuPerfCounter, PDH_FMT_DOUBLE, NULL, &perf) == ERROR_SUCCESS &&
+            (freq.CStatus == PDH_CSTATUS_VALID_DATA || freq.CStatus == PDH_CSTATUS_NEW_DATA) &&
+            (perf.CStatus == PDH_CSTATUS_VALID_DATA || perf.CStatus == PDH_CSTATUS_NEW_DATA) &&
+            freq.doubleValue > 0.0 && perf.doubleValue > 0.0) {
+            g_metrics.cpuClockGHz = (freq.doubleValue * perf.doubleValue) / 100000.0;
+        }
     }
 
     UpdateCPUTemp();
@@ -342,8 +444,12 @@ void UpdateMemory() {
     MEMORYSTATUSEX memInfo;
     memInfo.dwLength = sizeof(MEMORYSTATUSEX);
     if (GlobalMemoryStatusEx(&memInfo)) {
+        constexpr double GiB = 1024.0 * 1024.0 * 1024.0;
         g_metrics.memUsage = (double)memInfo.dwMemoryLoad;
-        g_metrics.memUsedGB = (double)(memInfo.ullTotalPhys - memInfo.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0);
+        g_metrics.memTotalGB = (double)memInfo.ullTotalPhys / GiB;
+        g_metrics.memUsedGB = (double)(memInfo.ullTotalPhys - memInfo.ullAvailPhys) / GiB;
+        g_metrics.memCommitGB = memInfo.ullTotalPageFile >= memInfo.ullAvailPageFile
+            ? (double)(memInfo.ullTotalPageFile - memInfo.ullAvailPageFile) / GiB : -1.0;
     }
 }
 
@@ -353,30 +459,47 @@ void UpdateNetwork() {
         return;
     }
 
+    if (_wcsicmp(g_activeAdapter, g_config.netAdapter) != 0) {
+        wcscpy_s(g_activeAdapter, g_config.netAdapter);
+        g_networkRate = {};
+    }
+
     PMIB_IF_TABLE2 pIfTable = NULL;
     if (GetIfTable2(&pIfTable) == NO_ERROR) {
         ULONGLONG now = GetTickCount64();
-        NetworkRate::Snapshot currentIfaces;
+        g_ifSnapshot.clear();
+        const bool specific = g_config.netAdapter[0] != L'\0';
+        bool hasHardwareUp = false;
+        if (!specific) {
+            for (ULONG i = 0; i < pIfTable->NumEntries; i++) {
+                MIB_IF_ROW2* row = &pIfTable->Table[i];
+                if (!IsIgnoredAdapter(row) && row->OperStatus == IfOperStatusUp &&
+                    row->InterfaceAndOperStatusFlags.HardwareInterface) {
+                    hasHardwareUp = true;
+                    break;
+                }
+            }
+        }
 
         for (ULONG i = 0; i < pIfTable->NumEntries; i++) {
             MIB_IF_ROW2* row = &pIfTable->Table[i];
-            
-            if (row->Type == IF_TYPE_SOFTWARE_LOOPBACK || 
-                row->Type == IF_TYPE_TUNNEL || 
-                row->InterfaceAndOperStatusFlags.FilterInterface || 
-                row->OperStatus != IfOperStatusUp) {
+            if (IsIgnoredAdapter(row) || row->OperStatus != IfOperStatusUp) continue;
+            if (specific) {
+                wchar_t id[64];
+                FormatAdapterGuid(row->InterfaceGuid, id, _countof(id));
+                if (_wcsicmp(id, g_config.netAdapter) != 0) continue;
+            } else if (hasHardwareUp && !row->InterfaceAndOperStatusFlags.HardwareInterface) {
                 continue;
             }
-
-            ULONG64 luidKey = row->InterfaceLuid.Value;
-            currentIfaces[luidKey] = { row->InOctets, row->OutOctets };
-
+            g_ifSnapshot.push_back({ row->InterfaceLuid.Value, { row->InOctets, row->OutOctets } });
         }
         FreeMibTable(pIfTable);
 
-        g_networkRate.Sample(std::move(currentIfaces), now);
+        g_networkRate.Sample(g_ifSnapshot, now);
         g_metrics.downloadSpeed = g_networkRate.download;
         g_metrics.uploadSpeed = g_networkRate.upload;
+        g_metrics.receivedMB = g_networkRate.received / 1048576.0;
+        g_metrics.sentMB = g_networkRate.sent / 1048576.0;
     } else {
         g_metrics.downloadSpeed = -1.0;
         g_metrics.uploadSpeed = -1.0;
@@ -393,32 +516,108 @@ void UpdateBattery() {
             g_metrics.hasBattery = true;
             g_metrics.batteryPercent = (double)sps.BatteryLifePercent;
             g_metrics.batteryCharging = (sps.BatteryFlag & 8) != 0 || (sps.ACLineStatus == 1 && sps.BatteryLifePercent < 100);
+            g_metrics.batterySeconds = (!g_metrics.batteryCharging && sps.BatteryLifeTime != (DWORD)-1 &&
+                                        sps.BatteryLifeTime < 86400 * 14) ? (int)sps.BatteryLifeTime : -1;
         } else if (sps.ACLineStatus == 1) {
             g_metrics.hasBattery = false;
             g_metrics.batteryPercent = 100.0;
             g_metrics.batteryCharging = false;
+            g_metrics.batterySeconds = -1;
         } else {
             g_metrics.hasBattery = false;
+            g_metrics.batterySeconds = -1;
         }
     }
 }
 
+static double WifiQuality() {
+    HANDLE client;
+    DWORD version;
+    if (WlanOpenHandle(2,nullptr,&version,&client) != ERROR_SUCCESS) return -1;
+    WLAN_INTERFACE_INFO_LIST* list = nullptr;
+    double result = -1;
+    if (WlanEnumInterfaces(client,nullptr,&list) == ERROR_SUCCESS) {
+        for (DWORD i = 0; i < list->dwNumberOfItems; ++i) {
+            auto& item = list->InterfaceInfo[i];
+            if (item.isState != wlan_interface_state_connected) continue;
+            DWORD size;
+            void* data = nullptr;
+            if (WlanQueryInterface(client,&item.InterfaceGuid,wlan_intf_opcode_current_connection,nullptr,&size,&data,nullptr) == ERROR_SUCCESS) {
+                if (size >= sizeof(WLAN_CONNECTION_ATTRIBUTES))
+                    result = static_cast<WLAN_CONNECTION_ATTRIBUTES*>(data)->wlanAssociationAttributes.wlanSignalQuality;
+                WlanFreeMemory(data);
+                break;
+            }
+        }
+        WlanFreeMemory(list);
+    }
+    WlanCloseHandle(client,nullptr);
+    return result;
+}
+
+static double GatewayLatency() {
+    MIB_IPFORWARD_TABLE2* table = nullptr;
+    if (GetIpForwardTable2(AF_INET,&table) != NO_ERROR) return -1;
+    ULONG best = ULONG_MAX, gateway = 0;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const auto& route = table->Table[i];
+        if (route.DestinationPrefix.PrefixLength || !route.NextHop.Ipv4.sin_addr.s_addr) continue;
+        MIB_IPINTERFACE_ROW iface{};
+        iface.Family = AF_INET;
+        iface.InterfaceLuid = route.InterfaceLuid;
+        if (GetIpInterfaceEntry(&iface) != NO_ERROR || !iface.Connected || route.Metric + iface.Metric >= best) continue;
+        best = route.Metric + iface.Metric;
+        gateway = route.NextHop.Ipv4.sin_addr.s_addr;
+    }
+    FreeMibTable(table);
+    if (!gateway) return -1;
+    HANDLE client = IcmpCreateFile();
+    if (client == INVALID_HANDLE_VALUE) return -1;
+    struct { ICMP_ECHO_REPLY reply; BYTE extra[32]; } buffer{};
+    DWORD replies = IcmpSendEcho(client,gateway,nullptr,0,nullptr,&buffer,sizeof(buffer),120);
+    IcmpCloseHandle(client);
+    return replies && buffer.reply.Status == IP_SUCCESS ? double(buffer.reply.RoundTripTime) : -1;
+}
+
 void UpdateAllMetrics() {
-    g_pdhReady = g_hPdhQuery && PdhCollectQueryData(g_hPdhQuery) == ERROR_SUCCESS;
     ULONGLONG now = GetTickCount64();
-    if (g_config.useLibreHardware) {
+    if (!g_config.Shown(Series::Wifi)) lastWireless = 0;
+    else if (!lastWireless || now - lastWireless >= 5000) {
+        lastWireless = now;
+        g_metrics.wifi = WifiQuality();
+    }
+    if (!g_config.Shown(Series::Latency)) lastPing = 0;
+    else if (!lastPing || now - lastPing >= 2000) {
+        lastPing = now;
+        g_metrics.latency = GatewayLatency();
+    }
+    if (!g_config.useLibreHardware || !(g_config.selection >> Series::Vram)) {
+        lastDetails = 0;
+        g_metrics.hardware = {};
+    } else if (!lastDetails || now - lastDetails >= 5000) {
+        lastDetails = now;
+        g_detailsRunning = true;
+        g_metrics.hardware = ReadHardwareDetails(g_config.Shown(Series::SsdTemp),
+            g_config.Shown(Series::Health) || g_config.Shown(Series::Discharge));
+    }
+    EnsureGpuCounter(g_config.showGPU || g_config.showGPUTemp);
+    EnsureDiskCounter(g_config.showDisk, g_config.targetDrive[0], now);
+    bool needPdh = g_config.showCPU || g_config.showGPU || g_config.showGPUTemp || g_config.showDisk;
+    g_pdhReady = needPdh && g_hPdhQuery && PdhCollectQueryData(g_hPdhQuery) == ERROR_SUCCESS;
+    if (g_config.useLibreHardware && (g_config.showCPUTemp || g_config.showGPUTemp)) {
         if (g_lastSensorPoll == 0 || now - g_lastSensorPoll >= 2000) {
             g_lastSensorPoll = now;
-            if (g_config.showCPUTemp || g_config.showGPUTemp) {
-                g_sensorStatus = ReadHardwareTemperatures();
-                g_localTemperatures = g_sensorStatus.temperatures;
-            } else g_localTemperatures = {};
+            g_sensorStatus = ReadHardwareTemperatures();
+            g_localTemperatures = g_sensorStatus.temperatures;
         }
     } else {
         g_lastSensorPoll = 0;
         g_localTemperatures = {};
-        if (g_sensorStatus.checked) {
+    }
+    if (!g_config.useLibreHardware) {
+        if (g_sensorStatus.checked || g_detailsRunning) {
             CloseHardwareSensors();
+            g_detailsRunning = false;
             g_sensorStatus = {};
         }
         if (g_gpuTemperatureApisInitialized) CloseGpuTemperatureApis();
@@ -470,10 +669,14 @@ static void Run() {
         }
         if (sample) {
             g_config = config;
-            g_config.showCPU |= config.alerts[0] != 0;
-            g_config.showGPU |= config.alerts[1] != 0;
-            g_config.showCPUTemp |= config.alerts[2] != 0 && config.useLibreHardware;
-            g_config.showGPUTemp |= config.alerts[3] != 0 && config.useLibreHardware;
+            g_config.showCPU |= config.Watches(Alert::Cpu) || config.Shown(Series::CpuClock);
+            g_config.showGPU |= config.Watches(Alert::Gpu);
+            g_config.showCPUTemp |= (config.Watches(Alert::CpuTemp) || config.rules.sensorLoss) && config.useLibreHardware;
+            g_config.showGPUTemp |= (config.Watches(Alert::GpuTemp) || config.rules.sensorLoss) && config.useLibreHardware;
+            g_config.showRAM |= config.Watches(Alert::Ram);
+            g_config.showDisk |= config.Watches(Alert::DiskFree) || config.Shown(Series::DiskRead) || config.Shown(Series::DiskWrite);
+            g_config.showBattery |= config.Watches(Alert::Battery) || config.Shown(Series::Remaining) || config.Shown(Series::Discharge);
+            g_config.showNet |= config.Shown(Series::Received) || config.Shown(Series::Sent);
             UpdateAllMetrics();
         }
         if (probe && config.useLibreHardware) g_sensorStatus = ReadHardwareTemperatures();
@@ -540,6 +743,7 @@ void UpdateAllMetrics() {
         auto& c = sampling::g_pendingConfig;
         c.showCPU = c.showGPU = c.showCPUTemp = c.showGPUTemp = true;
         c.showRAM = c.showDisk = c.showNet = c.showBattery = true;
+        c.selection |= Series::base;
     }
     sampling::g_requested = true;
     sampling::g_wake.notify_one();
@@ -559,6 +763,27 @@ bool RequestHardwareSensorRefresh() {
     sampling::g_sensorSnapshot = {};
     sampling::g_wake.notify_one();
     return true;
+}
+
+std::vector<NetworkAdapterInfo> ListNetworkAdapters() {
+    std::vector<NetworkAdapterInfo> result;
+    PMIB_IF_TABLE2 pIfTable = NULL;
+    if (GetIfTable2(&pIfTable) != NO_ERROR) return result;
+    for (ULONG i = 0; i < pIfTable->NumEntries; i++) {
+        MIB_IF_ROW2* row = &pIfTable->Table[i];
+        if (sampling::IsIgnoredAdapter(row) || !row->Alias[0]) continue;
+        wchar_t id[64];
+        sampling::FormatAdapterGuid(row->InterfaceGuid, id, _countof(id));
+        bool up = row->OperStatus == IfOperStatusUp;
+        if (!up && !row->InterfaceAndOperStatusFlags.HardwareInterface) continue;
+        result.push_back({id, row->Alias, up});
+    }
+    FreeMibTable(pIfTable);
+    std::sort(result.begin(), result.end(), [](const NetworkAdapterInfo& a, const NetworkAdapterInfo& b) {
+        if (a.up != b.up) return a.up > b.up;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    return result;
 }
 
 HardwareSensorStatus GetHardwareSensorStatus() {

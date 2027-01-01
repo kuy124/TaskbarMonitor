@@ -3,6 +3,7 @@
 #include "TaskbarPlacement.h"
 
 extern HWND g_hTaskbar;
+extern bool g_overlayHidden; // Session only; survives Explorer replacing the monitor window.
 extern TaskbarEdge g_taskbarEdge;
 extern int g_availableLength; // Longest clear gap, or the full length until Explorer reports its layout.
 

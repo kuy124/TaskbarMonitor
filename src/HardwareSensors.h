@@ -7,6 +7,12 @@ struct SensorTemperatures {
     double gpu = -1.0;
 };
 
+struct HardwareReadings {
+    double vram = -1, vramTotal = -1, gpuClock = -1, cpuPower = -1, gpuPower = -1, fan = -1;
+    double ssdTemp = -1, discharge = -1, health = -1;
+};
+HardwareReadings ReadHardwareDetails(bool storage, bool battery);
+
 struct HardwareSensorStatus {
     SensorTemperatures temperatures;
     bool checked = false;

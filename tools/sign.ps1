@@ -2,7 +2,7 @@
 # "Unknown Publisher" warning on this machine.
 $ErrorActionPreference = 'Stop'
 $target = $args[0]
-if (-not $target) { $target = 'TaskbarMonitor.exe' }
+if (-not $target) { $target = 'build/TaskbarMonitor.exe' }
 
 $subject = 'CN=TaskbarMonitor Developer'
 

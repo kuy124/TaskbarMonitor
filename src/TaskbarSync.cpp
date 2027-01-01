@@ -6,6 +6,7 @@
 #include <vector>
 
 HWND g_hTaskbar = NULL;
+bool g_overlayHidden = false;
 TaskbarEdge g_taskbarEdge = TaskbarEdge::Bottom;
 int g_availableLength = -1;
 static std::atomic<HWND> g_hMainWnd{nullptr};
@@ -386,7 +387,7 @@ void SyncWithTaskbar(HWND hWnd) {
     int target = freePosition.value_or(knownLayout ? gap.start :
         std::clamp(preferred, 0, std::max(0, trayStart - required)));
     int extent = freePosition ? required : knownLayout ? gap.length : std::min(required, trayStart);
-    if (extent <= 0) {
+    if (extent <= 0 || g_overlayHidden) {
         ShowWindow(hWnd, SW_HIDE);
         return;
     }
@@ -474,7 +475,7 @@ void ShutdownTaskbarHooks() {
     g_scanStop = true;
     if (g_scanEvent) SetEvent(g_scanEvent);
     if (g_scanThread) {
-        WaitForSingleObject(g_scanThread, 2000);
+        WaitForSingleObject(g_scanThread, INFINITE);
         CloseHandle(g_scanThread);
         g_scanThread = NULL;
     }

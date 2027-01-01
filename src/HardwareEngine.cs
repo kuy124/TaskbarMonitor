@@ -295,6 +295,61 @@ namespace TaskbarMonitor.Sensors
             return sensorComputer;
         }
 
+        // The native CLR host returns one Int32 per call. Cache one coherent probe in thousandths.
+        private static readonly double[] details = new double[9];
+        internal static int Detail(int index)
+        {
+            double value = details[index];
+            return value >= 0 && value < 2000000 ? (int)Math.Round(value * 1000) : -1;
+        }
+
+        internal static int ReadDetails(string options)
+        {
+            for (int i = 0; i < details.Length; ++i) details[i] = -1;
+            Computer computer = GetSensorComputer();
+            TryRead(delegate { computer.IsStorageEnabled = options.Contains("S"); });
+            TryRead(delegate { computer.IsBatteryEnabled = options.Contains("B"); });
+            foreach (IHardware h in computer.Hardware)
+            {
+                HardwareType type = h.HardwareType;
+                bool gpu = type == HardwareType.GpuNvidia || type == HardwareType.GpuAmd || type == HardwareType.GpuIntel;
+                if (!gpu && type != HardwareType.Cpu && type != HardwareType.Storage && type != HardwareType.Battery) continue;
+                if (!TryRead(h.Update)) continue;
+                double used = -1, total = -1, clock = -1, watts = -1, fan = -1;
+                foreach (ISensor s in h.Sensors)
+                {
+                    if (!s.Value.HasValue || float.IsNaN(s.Value.Value) || float.IsInfinity(s.Value.Value)) continue;
+                    double v = s.Value.Value;
+                    string name = s.Name;
+                    if (type == HardwareType.Battery && name == "Degradation Level" && v <= 100) {
+                        // A new battery can hold more than its nominal design capacity.
+                        details[8] = Math.Min(100,100-v);
+                        continue;
+                    }
+                    if (v < 0 || (v == 0 && s.SensorType == SensorType.Power)) continue;
+                    if (gpu) {
+                        if (s.SensorType == SensorType.SmallData) {
+                            if (name == "GPU Memory Used" || name == "D3D Dedicated Memory Used") used = v / 1024;
+                            if (name == "GPU Memory Total" || name == "D3D Dedicated Memory Total") total = v / 1024;
+                        }
+                        if (s.SensorType == SensorType.Clock && name == "GPU Core") clock = v;
+                        if (s.SensorType == SensorType.Power && (name == "GPU Power" || name == "GPU Package" || name == "GPU Board Power" || name == "GPU PPT" || name == "GPU Total" || name == "GPU Core")) watts = Math.Max(watts,v);
+                        if (s.SensorType == SensorType.Fan) fan = Math.Max(fan,v);
+                    } else if (type == HardwareType.Cpu && s.SensorType == SensorType.Power && name == "CPU Package") details[3] = v;
+                    else if (type == HardwareType.Battery) {
+                        if (name == "Discharge Rate" && s.SensorType == SensorType.Power) details[7] = v;
+                    } else if (type == HardwareType.Storage && s.SensorType == SensorType.Temperature && Valid(v)) {
+                        var disk = h as LibreHardwareMonitor.Hardware.Storage.StorageDevice;
+                        if (disk != null && (disk.Storage.IsSSD || disk.Storage.IsNVMe)) details[6] = Math.Max(details[6],v);
+                    }
+                }
+                if (gpu && (total > details[1] || (details[1] < 0 && (used >= 0 || clock >= 0 || fan >= 0 || watts >= 0)))) {
+                    details[0] = used; details[1] = total; details[2] = clock; details[4] = watts; details[5] = fan;
+                }
+            }
+            return 0;
+        }
+
         private static void ReadCpu(ref double cpu, ref int source)
         {
             if ((CpuDriverStatus() & 1) == 0) return;

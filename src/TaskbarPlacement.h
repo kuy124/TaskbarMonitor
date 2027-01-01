@@ -94,8 +94,9 @@ struct PlacementRect {
 
 class WheelDeltaAccumulator {
 public:
-    int Consume(int wheelDelta, bool side) {
+    int Consume(int wheelDelta, bool invert) {
         if (!wheelDelta) return 0;
+        if (invert) wheelDelta = -wheelDelta;
         // Starting the other way round discards the unfinished remainder,
         // otherwise a quick reversal has to push through sub-pixel friction.
         if ((remainder > 0) != (wheelDelta > 0)) remainder = 0;
@@ -106,7 +107,7 @@ public:
         const int step = std::abs(wheelDelta) >= 120 ? 3 : 1;
         const int pixels = remainder / step;
         remainder -= pixels * step;
-        return side ? -pixels : pixels;
+        return pixels;
     }
 
 private:

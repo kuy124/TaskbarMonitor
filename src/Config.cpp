@@ -12,7 +12,7 @@ static constexpr wchar_t TemperatureModeValue[] = L"TemperatureMode";
 
 static bool GetCurrentExecutablePath(wchar_t* outPath, DWORD pathCount) {
     DWORD length = GetModuleFileNameW(NULL, outPath, pathCount);
-    return length > 0 && length < pathCount;
+    return length > 0 && length < pathCount - 1;
 }
 
 static bool CommandUsesExecutable(const wchar_t* command, const wchar_t* executablePath) {
@@ -144,48 +144,35 @@ static bool DeleteApprovalState() {
     return deleteResult == ERROR_SUCCESS || deleteResult == ERROR_FILE_NOT_FOUND;
 }
 
-void SetDefaults() {
-    g_config = MonitorConfig{};
-    g_config.showNet         = true;
-    g_config.showCPU         = true;
-    g_config.showGPU         = true;
-    g_config.showCPUTemp     = true;
-    g_config.showGPUTemp     = true;
-    g_config.showRAM         = true;
-    g_config.showDisk        = true;
-    g_config.showBattery     = true;
-    g_config.showUptime      = true;
-    wcscpy_s(g_config.targetDrive, L"C:\\");
+void SetDefaults(MonitorConfig& config) {
+    config = MonitorConfig{};
+    config.showNet = config.showCPU = config.showGPU = true;
+    config.showCPUTemp = config.showGPUTemp = true;
+    config.showRAM = config.showDisk = config.showBattery = config.showUptime = true;
+    wcscpy_s(config.targetDrive, L"C:\\");
 
-    g_config.alignment       = ALIGN_LEFT;
-    g_config.rowMode         = ROW_AUTO;
-    g_config.offsetX         = 12;
-    g_config.offsetY         = 0;
-    g_config.itemSpacing     = 10;
-    g_config.showDividers    = true;
+    config.alignment    = ALIGN_LEFT;
+    config.rowMode      = ROW_AUTO;
+    config.offsetX      = 12;
+    config.itemSpacing  = 10;
+    config.showDividers = true;
 
-    wcscpy_s(g_config.fontFamily, L"Segoe UI Variable Display");
-    g_config.fontSize        = 11;
-    g_config.fontWeight      = FW_SEMIBOLD;
+    wcscpy_s(config.fontFamily, L"Segoe UI Variable Display");
+    config.fontSize      = 8;
+    config.fontWeight    = FW_SEMIBOLD;
+    config.refreshRateMs = 1000;
+    config.netUnit       = NET_UNIT_BITS;
+    config.autoUpdate    = true;
 
-    g_config.refreshRateMs   = 1000;
-    g_config.netUnit         = NET_UNIT_BITS;
-    g_config.clickThrough    = false;
-    g_config.runAtStartup    = false;
-    g_config.useLibreHardware = false;
-    g_config.temperatureChoiceMade = false;
-    g_config.autoUpdate      = true;
-
-    g_config.themeMode       = THEME_AUTO;
-    g_config.settingsTheme   = 0;
-    g_config.transparentBg   = true;
-    g_config.autoContrast    = true;
-    g_config.colLabel        = RGB(200, 205, 215);
-    g_config.colValue        = RGB(255, 255, 255);
-    g_config.colNetUp        = RGB(110, 240, 170);
-    g_config.colNetDown      = RGB(115, 215, 255);
-    g_config.colDivider      = RGB(80, 85, 95);
-    g_config.colBackground   = RGB(25, 25, 28);
+    config.themeMode     = THEME_AUTO;
+    config.transparentBg = true;
+    config.autoContrast  = true;
+    config.colLabel      = RGB(200, 205, 215);
+    config.colValue      = RGB(255, 255, 255);
+    config.colNetUp      = RGB(110, 240, 170);
+    config.colNetDown    = RGB(115, 215, 255);
+    config.colDivider    = RGB(80, 85, 95);
+    config.colBackground = RGB(25, 25, 28);
 }
 
 void LoadConfig() {
@@ -235,7 +222,7 @@ void LoadConfig() {
             if (!ValidOrder(groups)) return defaultOrder;
             constexpr DWORD first[] = {Series::Upload, Series::Cpu, Series::Gpu, Series::Ram, Series::Battery,
                 Series::CpuTemp, Series::GpuTemp, Series::DiskActivity, Series::Uptime};
-            ReadingOrder result{};
+            ReadingOrder result = defaultOrder;
             int n = 0;
             for (auto id : groups) {
                 result[n++] = first[id];
@@ -244,21 +231,73 @@ void LoadConfig() {
             return result;
         };
         Groups oldOrder{};
-        if (!readBinary(L"ReadingOrderV2", g_config.order) && readBinary(L"ReadingOrder", oldOrder))
-            g_config.order = expand(oldOrder);
+        using PreviousOrder = std::array<DWORD, 12>;
+        PreviousOrder previousOrder{};
+        if (!readBinary(L"ReadingOrderV3", g_config.order)) {
+            if (readBinary(L"ReadingOrderV2", previousOrder)) {
+                if (ValidOrder(previousOrder)) std::copy(previousOrder.begin(), previousOrder.end(), g_config.order.begin());
+            } else if (readBinary(L"ReadingOrder", oldOrder)) g_config.order = expand(oldOrder);
+        }
         if (!ValidOrder(g_config.order)) g_config.order = defaultOrder;
         const auto defaults = g_config.profiles;
         struct OldProfile { DWORD visible, rows, interval; Groups order; };
         std::array<OldProfile, 3> old{};
-        if (!readBinary(L"ProfilesV2", g_config.profiles) && readBinary(L"ProfilesV1", old)) {
-            for (size_t i = 0; i < old.size(); ++i)
-                g_config.profiles[i] = {old[i].visible, old[i].rows, old[i].interval, expand(old[i].order)};
+        struct PreviousProfile { DWORD visible, rows, interval; PreviousOrder order; };
+        std::array<PreviousProfile, 3> previous{};
+        if (!readBinary(L"ProfilesV3", g_config.profiles)) {
+            if (readBinary(L"ProfilesV2", previous)) {
+                for (size_t i = 0; i < previous.size(); ++i) {
+                    const auto& p = previous[i];
+                    if (!ValidOrder(p.order)) continue;
+                    g_config.profiles[i] = {p.visible, p.rows, p.interval};
+                    std::copy(p.order.begin(), p.order.end(), g_config.profiles[i].order.begin());
+                }
+            } else if (readBinary(L"ProfilesV1", old)) {
+                for (size_t i = 0; i < old.size(); ++i)
+                    g_config.profiles[i] = {old[i].visible, old[i].rows, old[i].interval, expand(old[i].order)};
+            }
         }
         for (size_t i = 0; i < defaults.size(); ++i)
             if (!g_config.profiles[i].Valid()) g_config.profiles[i] = defaults[i];
-        readBinary(L"AlertLimits", g_config.alerts);
+        ReadDword(L"ActiveProfile", g_config.activeProfile);
+        if (g_config.activeProfile < -1 || g_config.activeProfile >= 3) g_config.activeProfile = -1;
+        std::array<int, 4> oldAlerts{};
+        if (!readBinary(L"AlertLimitsV2", g_config.alerts) && readBinary(L"AlertLimits", oldAlerts))
+            std::copy(oldAlerts.begin(), oldAlerts.end(), g_config.alerts.begin());
         for (size_t i = 0; i < g_config.alerts.size(); ++i)
-            if (g_config.alerts[i] < 0 || g_config.alerts[i] > (i < 2 ? 100 : 150)) g_config.alerts[i] = 0;
+            if (g_config.alerts[i] < 0 || g_config.alerts[i] > Alert::maximum[i]) g_config.alerts[i] = 0;
+        // Older profiles shared the current alert limits. Keep those limits on first switch.
+        if (!readBinary(L"ProfileAlertsV1", g_config.profileAlerts))
+            g_config.profileAlerts.fill(g_config.alerts);
+        for (auto& limits : g_config.profileAlerts)
+            for (size_t i = 0; i < limits.size(); ++i)
+                if (limits[i] < 0 || limits[i] > Alert::maximum[i]) limits[i] = 0;
+        ReadDword(L"AlertCooldownSec", g_config.alertCooldownSec);
+        ReadDword(L"HistoryMinutes", g_config.historyMinutes);
+        int range = g_config.historyMinutes;
+        if (range != 1 && range != 5 && range != 15 && range != 60) g_config.historyMinutes = 1;
+        readBinary(L"SelectionV1", g_config.selection);
+        g_config.selection &= Series::all;
+        readBinary(L"AppearanceV1", g_config.appearance);
+        auto& a = g_config.appearance;
+        if (a.mode < Classic || a.mode > Rotating) a.mode = Classic;
+        if (a.rotationSec < 1 || a.rotationSec > 300) a.rotationSec = 5;
+        for (auto& r : a.reading) {
+            r.label[_countof(r.label)-1] = 0;
+            if (r.decimals < -1 || r.decimals > 3 || r.labelMode < 0 || r.labelMode > 3 || r.warning < 0 ||
+                (r.color != CLR_INVALID && r.color > 0xffffff)) r = {};
+        }
+        readBinary(L"AlertRulesV1", g_config.rules);
+        auto& rules = g_config.rules;
+        if (rules.sustain < 0 || rules.sustain > 3600) rules.sustain = 0;
+        if (rules.quietStart < 0 || rules.quietEnd < 0 || rules.quietStart >= 1440 || rules.quietEnd >= 1440)
+            rules.quietStart = rules.quietEnd = 0;
+        for (int i = 0; i < Alert::Count; ++i) {
+            auto validate = [i](int& limit) { if (limit < 0 || limit > Alert::maximum[i]) limit = 0; };
+            validate(rules.critical[i]);
+            for (auto& p : g_config.profiles) validate(p.critical[i]);
+        }
+        if (g_config.alertCooldownSec < 0 || g_config.alertCooldownSec > 3600) g_config.alertCooldownSec = 60;
 
         ReadDword(L"Alignment", g_config.alignment);
         ReadDword(L"RowMode", g_config.rowMode);
@@ -280,9 +319,11 @@ void LoadConfig() {
             g_config.temperatureChoiceMade = true;
         }
         ReadBool(L"AutoUpdate", g_config.autoUpdate);
+        ReadBool(L"HotkeysEnabled", g_config.hotkeysEnabled);
 
         ReadDword(L"ThemeMode", g_config.themeMode);
         ReadDword(L"SettingsTheme", g_config.settingsTheme);
+        ReadBool(L"ThemeSettingsUi", g_config.themeSettingsUi);
         ReadBool(L"TransparentBg", g_config.transparentBg);
         ReadBool(L"AutoContrast", g_config.autoContrast);
         ReadColor(L"ColLabel", g_config.colLabel);
@@ -294,7 +335,7 @@ void LoadConfig() {
 
         auto ReadString = [&](const wchar_t* name, wchar_t* target, DWORD capacity) {
             DWORD type = 0, size = capacity * sizeof(wchar_t);
-            wchar_t buffer[64] = {};
+            wchar_t buffer[128] = {};
             if (RegQueryValueExW(hKey, name, NULL, &type, (LPBYTE)buffer, &size) == ERROR_SUCCESS &&
                 type == REG_SZ && size >= sizeof(wchar_t) && size <= capacity * sizeof(wchar_t) &&
                 size % sizeof(wchar_t) == 0 && buffer[size / sizeof(wchar_t) - 1] == L'\0') {
@@ -304,6 +345,14 @@ void LoadConfig() {
         ReadString(L"TargetDrive", g_config.targetDrive, 8);
         ReadString(L"FontFamily", g_config.fontFamily, 64);
         ReadString(L"Display", g_config.display, CCHDEVICENAME);
+        ReadString(L"NetAdapter", g_config.netAdapter, _countof(g_config.netAdapter));
+        for (int i = 0; i < 3; ++i) {
+            wchar_t key[20];
+            swprintf_s(key, L"ProfileName%d", i);
+            ReadString(key, g_config.profileNames[i], _countof(g_config.profileNames[i]));
+            if (!g_config.profileNames[i][0])
+                wcscpy_s(g_config.profileNames[i], defaultProfileNames[i]);
+        }
 
         RegCloseKey(hKey);
     }
@@ -313,7 +362,7 @@ void LoadConfig() {
     if (g_config.themeMode < THEME_AUTO || g_config.themeMode > THEME_CUSTOM) g_config.themeMode = THEME_AUTO;
     if (g_config.settingsTheme < 0 || g_config.settingsTheme > 2) g_config.settingsTheme = 0;
     if (g_config.itemSpacing < 0 || g_config.itemSpacing > 100) g_config.itemSpacing = 10;
-    if (g_config.fontSize < 1 || g_config.fontSize > 24) g_config.fontSize = 11;
+    if (g_config.fontSize < 1 || g_config.fontSize > 24) g_config.fontSize = 8;
     if (g_config.refreshRateMs < 100 || g_config.refreshRateMs > 10000) g_config.refreshRateMs = 1000;
     if (g_config.targetDrive[0] < L'A' || g_config.targetDrive[0] > L'Z' ||
         wcscmp(g_config.targetDrive + 1, L":\\") != 0) wcscpy_s(g_config.targetDrive, L"C:\\");
@@ -352,10 +401,24 @@ bool SaveConfig(HWND owner) {
         WriteBool(L"ShowDisk", g_config.showDisk);
         WriteBool(L"ShowBattery", g_config.showBattery);
         WriteBool(L"ShowUptime", g_config.showUptime);
-        WriteValue(L"ReadingOrderV2", REG_BINARY, (const BYTE*)&g_config.order, sizeof(g_config.order));
-        WriteValue(L"ProfilesV2", REG_BINARY, (const BYTE*)&g_config.profiles, sizeof(g_config.profiles));
-        WriteValue(L"AlertLimits", REG_BINARY, (const BYTE*)&g_config.alerts, sizeof(g_config.alerts));
+        WriteValue(L"ReadingOrderV3", REG_BINARY, (const BYTE*)&g_config.order, sizeof(g_config.order));
+        WriteValue(L"ProfilesV3", REG_BINARY, (const BYTE*)&g_config.profiles, sizeof(g_config.profiles));
+        WriteValue(L"SelectionV1", REG_BINARY, (const BYTE*)&g_config.selection, sizeof(g_config.selection));
+        WriteValue(L"AppearanceV1", REG_BINARY, (const BYTE*)&g_config.appearance, sizeof(g_config.appearance));
+        WriteValue(L"AlertRulesV1", REG_BINARY, (const BYTE*)&g_config.rules, sizeof(g_config.rules));
+        WriteDword(L"HistoryMinutes", g_config.historyMinutes);
+        WriteValue(L"ProfileAlertsV1", REG_BINARY, (const BYTE*)&g_config.profileAlerts, sizeof(g_config.profileAlerts));
+        WriteDword(L"ActiveProfile", (DWORD)g_config.activeProfile);
+        for (int i = 0; i < 3; ++i) {
+            wchar_t key[20];
+            swprintf_s(key, L"ProfileName%d", i);
+            WriteValue(key, REG_SZ, (const BYTE*)g_config.profileNames[i],
+                       (DWORD)((wcslen(g_config.profileNames[i]) + 1) * sizeof(wchar_t)));
+        }
+        WriteValue(L"AlertLimitsV2", REG_BINARY, (const BYTE*)&g_config.alerts, sizeof(g_config.alerts));
+        WriteDword(L"AlertCooldownSec", (DWORD)g_config.alertCooldownSec);
         WriteValue(L"Display", REG_SZ, (const BYTE*)g_config.display, (DWORD)((wcslen(g_config.display)+1)*sizeof(wchar_t)));
+        WriteValue(L"NetAdapter", REG_SZ, (const BYTE*)g_config.netAdapter, (DWORD)((wcslen(g_config.netAdapter)+1)*sizeof(wchar_t)));
 
         WriteDword(L"Alignment", (DWORD)g_config.alignment);
         WriteDword(L"RowMode", (DWORD)g_config.rowMode);
@@ -374,9 +437,11 @@ bool SaveConfig(HWND owner) {
             WriteBool(L"UseLibreHardware", g_config.useLibreHardware);
         }
         WriteBool(L"AutoUpdate", g_config.autoUpdate);
+        WriteBool(L"HotkeysEnabled", g_config.hotkeysEnabled);
 
         WriteDword(L"ThemeMode", (DWORD)g_config.themeMode);
         WriteDword(L"SettingsTheme", (DWORD)g_config.settingsTheme);
+        WriteBool(L"ThemeSettingsUi", g_config.themeSettingsUi);
         WriteBool(L"TransparentBg", g_config.transparentBg);
         WriteBool(L"AutoContrast", g_config.autoContrast);
         WriteDword(L"ColLabel", (DWORD)g_config.colLabel);
@@ -442,15 +507,16 @@ bool SetAutostart(bool enable) {
     if (enable) {
         wchar_t exePath[MAX_PATH * 2] = { 0 };
         if (!GetCurrentExecutablePath(exePath, _countof(exePath))) return false;
+        wchar_t command[_countof(exePath) + _countof(L"\"\" --autostart")];
+        int length = swprintf_s(command, _countof(command), L"\"%ls\" --autostart", exePath);
+        if (length < 0) return false;
 
         HKEY hKey = NULL;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &hKey, NULL) != ERROR_SUCCESS) {
             return false;
         }
 
-        wchar_t command[MAX_PATH * 2] = { 0 };
-        swprintf(command, _countof(command), L"\"%ls\" --autostart", exePath);
-        DWORD byteCount = (DWORD)((wcslen(command) + 1) * sizeof(wchar_t));
+        DWORD byteCount = (DWORD)((length + 1) * sizeof(wchar_t));
         LONG writeResult = RegSetValueExW(hKey, APP_NAME, 0, REG_SZ, (const BYTE*)command, byteCount);
         RegCloseKey(hKey);
         if (writeResult != ERROR_SUCCESS) return false;
