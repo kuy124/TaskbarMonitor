@@ -11,6 +11,36 @@ Track network speeds, CPU and GPU usage, temperatures, and battery health on you
 
 Requires Windows 10 or 11 (x64). Built-in hardware sensors also require .NET Framework 4.7.2 or later.
 
+<details>
+<summary>New controls in the development build (after 1.2.14)</summary>
+
+The download above is the published release. [Build from source](#setup-and-troubleshooting) to try these changes.
+
+### Readings and appearance
+
+- Press **Ctrl+F** in Settings to find a page, setting, or reading. Settings remembers the last page you closed. Drag the window edges to resize it.
+- In **Metrics → Readings and styles**, search by name or filter by hardware group, enabled readings, available readings, or favorites. **Select all** and **Deselect all** change the taskbar visibility of the filtered results. The **Standard readings** preset selects the original 12 readings.
+- Select several names with **Ctrl** or **Shift** to edit their colors, precision, icons, or units together. The checkboxes control taskbar visibility. **Live preview** uses the latest samples; a newly enabled reading may need **OK → Apply** before it has data.
+- Use **Ranges** to choose four colors and the three values where the color changes. For example, `50`, `75`, and `90` give CPU usage four ranges. Alert and highlight colors take priority. The label and value color buttons also accept HEX and RGB.
+- **Colors → Manage themes** previews, saves, renames, imports and exports six-color palettes (`.tbmtheme`). **Colors → Appearance** adjusts background opacity, rounded corners and mini graph gradients. Its `.tbmstyle` files also include font, spacing, rows, units, display mode, pins, favorites and per-reading styles. Turn off **Transparent** to use background opacity and corners.
+- **Reset page** resets only the current page. **Undo** in Settings restores the last applied configuration. In the readings and alert editors it restores the values you opened the editor with.
+
+### Charts and quick actions
+
+Hover over a dashboard chart to see the sample time and value. Click the chart to expand it, then choose a second reading under **Compare**. The second line is dashed. Different units use separate scales. **Pause** freezes the view while sampling and alerts continue.
+
+Right-click a taskbar reading to open statistics, edit its appearance, configure alerts, pin it, or hide it. Pins appear before the other readings and remain visible during rotation. If the pins leave too little room to scroll, the entire layout scrolls together. Turn off click-through mode to use the menu.
+
+### Automatic profiles and refresh
+
+Open **System → Automation and shortcuts**. Enter foreground app filenames such as `editor.exe; render.exe` beside a profile. App matches take priority, followed by Windows-detected fullscreen gaming, other fullscreen windows, the power source, then the default profile. Leave a rule on **Manual** to skip it. Automatic changes are temporary. You can also hide the monitor in full screen, minimize Settings to the tray, and change the two global shortcuts.
+
+**Adaptive refresh** is optional. The defaults are 500 ms for gaming, 5 seconds after 2 minutes idle, and 10 seconds on battery. Battery takes priority over idle and gaming. Otherwise the normal interval comes from System or the active profile. Slower sampling can delay alerts or miss short spikes. Hardware sensors have their own polling limits.
+
+**About** shows the active profile, refresh interval, sample age, memory use, sensor sources, and links to the changelog and GitHub. **Check for updates** works separately from scheduled checks. An elevated session opens the GitHub release page for a manual download.
+
+</details>
+
 ## Get started
 
 1. Right-click the ZIP, choose **Extract All**, then run `TaskbarMonitor.exe` inside the `TaskbarMonitor` folder.
