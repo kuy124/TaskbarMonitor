@@ -1,92 +1,120 @@
 # <img src="assets/logo.svg" alt="" width="36" height="36"> TaskbarMonitor
 
-See network speed, CPU and GPU usage, temperatures, memory, and more on your Windows taskbar.
+Track network speeds, CPU and GPU usage, temperatures, and battery health on your Windows taskbar. Choose from 28 readings and hover over a value to see its recent range.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="screenshots/taskbar-dark.png">
-  <img src="screenshots/taskbar.png" alt="All readings in two rows, from network speed to battery and uptime">
+  <img src="screenshots/taskbar.png" alt="Two rows of taskbar readings showing network speeds, CPU and GPU usage, temperatures, memory, disk space, battery and uptime">
 </picture>
 
-**Requirements:** Windows 10 or 11 (x64). Built-in sensors need .NET Framework 4.7.2 or later.
+**[Download TaskbarMonitor 1.2.14 for Windows x64](https://github.com/kuy124/TaskbarMonitor/releases/download/1.2.14/TaskbarMonitor.1.2.14.zip)** · [Release notes and SHA-256 checksum](https://github.com/kuy124/TaskbarMonitor/releases/tag/1.2.14) · [Latest release](https://github.com/kuy124/TaskbarMonitor/releases/latest)
 
-1. **[Download for Windows](https://github.com/kuy124/TaskbarMonitor/releases/latest)**. Under **Assets**, choose the TaskbarMonitor ZIP.
-2. Select **Extract All**, then run `TaskbarMonitor.exe`.
-3. Click a reading to open **Settings**. Select **Metrics**, pick a preset, and click **Apply**.
+Requires Windows 10 or 11 (x64). Built-in hardware sensors also require .NET Framework 4.7.2 or later.
 
-## Examples
+## Get started
 
-**Essentials** · Network, CPU, and memory in one row
+1. Right-click the ZIP, choose **Extract All**, then run `TaskbarMonitor.exe` inside the `TaskbarMonitor` folder.
+2. Click a taskbar reading or right-click the tray icon and choose **Settings**.
+3. Open **Metrics**, choose a preset, and click **Apply**. Use **Position → Reading rows** to choose one row, two rows, or **Automatic**.
 
-![Essentials in one row](screenshots/essentials.png)
+| Essentials · one row | Performance · two rows |
+| --- | --- |
+| ![Network speeds, CPU usage and memory](screenshots/essentials.png) | ![CPU and GPU usage, temperatures, memory and disk readings](screenshots/performance.png) |
 
-**Performance** · Usage, temperatures, memory, and storage in two rows
-
-![Performance in two rows](screenshots/performance.png)
-
-Choose one or two rows in **Position → Reading rows**. On a top or bottom taskbar, scroll down to see readings to the right and up to return to the left.
+On a top or bottom taskbar, **scroll down to see readings to the right** and up to return to the left. On a side taskbar, readings stack vertically.
 
 ![Scrolling from network speed to battery and uptime](screenshots/scrolling.gif)
 
+If clicks and scrolling pass through to the taskbar, right-click the tray icon and turn off **Click-through mode**. This also restores tooltips when **Hover details** is enabled.
+
 ## Choose individual readings
 
-Open **Settings → Metrics → Readings and styles**. Click a checkbox or press **Space** in the list to show or hide a reading. Click its name to edit the style. Sample values show how the selected reading looks, even when hidden, and how the checked readings fit together on the taskbar. **Reset style** restores just the selected reading's appearance. Click **OK → Apply** to save.
+Open **Settings → Metrics → Readings and styles**. Click a checkbox or press <kbd>Space</kbd> to show or hide a reading. For example, you can show download speed without upload speed, or free space without disk activity.
 
-Upload and download, memory usage and used GB, and disk activity and free space can each be shown separately. The three quick presets restore standard readings; extra readings start off.
+Click a reading's name to change its label, icon, color, decimal places, or units. The upper preview shows that reading even when it's hidden. The lower preview shows how all checked readings fit together. Both use sample values.
 
-| Optional readings | Source and availability |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/readings-dark.png">
+  <img src="screenshots/readings.png" width="760" alt="Readings and styles with five readings checked, CPU usage renamed Processor, and mini graphs in both previews">
+</picture>
+
+- **Display mode:** Choose **Classic** for full units, **Compact** for shorter values, **Mini graphs** for trends, or **Rotating pairs** to show two readings at a time. For rotating pairs, set an interval of 1 to 300 seconds and choose the order in **Profiles**.
+- **Highlight:** Change the value color when a reading reaches a limit. Check **At or below** for low values, or enter `0` to turn highlighting off. Use the unit beside the field, including °C for temperatures and bytes per second for transfer rates. Set up Windows notifications separately in **Activity**.
+- **Reset style** restores only the selected reading's appearance. The **Metrics** presets replace your selection. Even **All readings** selects only the 12 standard readings, so add optional readings after choosing a preset.
+
+For a shared color scheme, choose a preset in **Colors** and check **Apply custom palette to Settings & Dashboard**. To change the taskbar font, size, or weight, open **Text**.
+
+**Saving changes:** Click **OK** in the editor, then **Apply** or **Save and close** in Settings. The **Unsaved changes** label stays visible across tabs until you save or undo your edits. If you close Settings first, you can [save, discard, or keep editing](screenshots/unsaved-dark.png).
+
+<details>
+<summary>Optional readings and hardware requirements</summary>
+
+| Reading | Source and availability |
 | --- | --- |
-| CPU clock, disk read and write speeds, battery time left | Windows counters for the selected drive and Windows battery estimates. Time left requires a discharging battery. |
-| Data received and sent | Traffic counted while monitoring the selected adapter this session. Changing adapters resets both totals. |
-| Gateway latency | One echo request to the default IPv4 gateway every two seconds at most. A router that blocks echo requests shows `N/A`. |
+| CPU clock, disk read and write speeds | Windows performance counters. Choose the drive in **Metrics**. |
+| Battery time left | Windows estimates the time remaining while the battery is discharging. |
+| Data received and sent | Session totals for the adapter in **System → Network adapter**. Changing adapters resets both totals. |
+| Gateway latency | TaskbarMonitor pings the default IPv4 gateway at most once every two seconds. Routers that ignore ping requests show `N/A`. |
 | Wi-Fi signal | First connected Wi-Fi interface. Windows may require location access. |
 | GPU memory, GPU clock, GPU fan RPM, CPU and GPU power | Enable **Temperatures → Use built-in hardware sensors**. GPU details use the adapter with the largest reported dedicated memory. |
 | SSD temperature, battery discharge rate and health | Built-in hardware sensors. Temperature shows the hottest reported SSD sensor. Battery health is capped at 100%. |
 
-Unavailable readings show `N/A`. Optional hardware details refresh at most every five seconds. A device can expose some sensors and omit others.
-
-**Appearance:** Choose Classic, Compact, Mini graphs or Rotating pairs. Rotation follows the order in Profiles. Change a reading's short label, icon, color, decimal places or units. The Fahrenheit switch applies to temperature displays. Highlight limits use the units printed beside the field, including °C for temperature and bytes per second for transfer rates. Highlights do not send notifications.
-
-<details>
-<summary>Dashboard, alerts, profiles and multiple displays</summary>
-
-Right-click the tray icon for live charts. In **Settings → Dashboard**, select **1 minute**, **5 minutes**, **15 minutes** or **1 hour**. Click **Apply** to remember the range. Charts keep the last sample per second for up to one hour in memory. Gaps mean a reading was unavailable or was not being sampled.
-
-Hover over a taskbar reading for its current value, source for CPU/GPU temperatures, and minimum, maximum and average. **Dashboard → Statistics** shows the same details and a larger graph for the selected reading. Range statistics use the chart points. Session statistics use every available sample since launch or **Reset session statistics**. Resetting statistics leaves the charts intact. Click-through mode disables hover details.
-
-![Settings opens on Dashboard with 60 seconds of sample readings](screenshots/dashboard.png)
-
-- **Activity:** Set alerts for high CPU, GPU or memory usage (%), high measured CPU or GPU temperature (°C), low free disk space (GB) or low battery (%) while discharging. A limit of `0` turns that alert off. A recovery margin (hysteresis) and a configurable cooldown prevent repeated notifications near the limit.
-- **Activity → Alert rules:** Set separate critical limits and how long a reading must stay beyond a limit. Enable recovery notifications or alerts when a previously measured CPU or GPU temperature disappears. Quiet hours use local time and can cross midnight. Matching start and end times disable quiet hours.
-- **Activity → History and mute:** Review the latest 100 events this session. Mute notifications immediately for 15 minutes, an hour or until restart. Events still appear in the log while notifications are muted.
-- **Profiles:** Drag one tile onto another to swap them. For example, put Battery beside Download. Check the preview and click **Apply**.
-- **Save a layout:** Choose **Gaming**, **Work** or **Battery saver**, then **Store current → Apply**. Restore it with **Load profile → Apply**.
-- **Profiles → Taskbar display:** Choose one screen with a Windows taskbar. If you disconnect it, readings move to the primary screen.
-
-| Activity | Profiles |
-| --- | --- |
-| ![Alert limits](screenshots/activity.png) | ![Battery beside Download in the layout preview](screenshots/profiles.png) |
+Unavailable readings show `N/A`. TaskbarMonitor checks optional hardware sensors at most once every five seconds. Which readings are available depends on your hardware.
 
 </details>
 
+## Dashboard and statistics
+
+Right-click the tray icon for live charts. Open **Settings → Dashboard** to choose **1 minute**, **5 minutes**, **15 minutes**, or **1 hour**. Click **Apply** to remember the range.
+
+| Dashboard | Statistics |
+| --- | --- |
+| ![Dashboard with one minute of sample readings](screenshots/dashboard.png) | ![Sample CPU usage peaked at 78% in the last minute and 92% during the session](screenshots/statistics-dark.png) |
+
+Choose **Statistics** to compare a reading's minimum, maximum, and average over the selected range with the whole session. Hover over a taskbar reading for the same figures and the source of CPU or GPU temperatures.
+
+Charts keep the last sample from each second in memory for up to an hour. Gaps mean TaskbarMonitor couldn't get a value or wasn't sampling that reading. Session statistics use every available sample since launch. **Reset session statistics** starts a new comparison without clearing the charts.
+
+## Profiles and shortcuts
+
+In [**Profiles**](screenshots/profiles.png), drag one tile onto another to swap them, or focus a tile and use the arrow keys. Choose a screen under **Taskbar display**. If you disconnect it, readings move to the primary taskbar.
+
+Choose **Gaming**, **Work**, or **Battery saver** and edit the name if you like. **Store current → Apply** saves the selected readings, their order, row count, refresh interval, and alert limits. Switch with **Load profile → Apply** or right-click the tray icon and choose **Profiles**.
+
+Turn on **System → Enable global hotkeys**, then click **Apply**.
+
+| Shortcut | Action |
+| --- | --- |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>M</kbd> | Show or hide the taskbar readings. |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>P</kbd> | Switch to the next profile. |
+
+## Alerts and quiet hours
+
+In **Activity**, set warning limits for CPU, GPU, or memory usage, measured CPU or GPU temperatures, free disk space, or battery level while discharging. Disk and battery alerts trigger at or below the limit. Enter `0` to disable a limit.
+
 <details>
-<summary>Scrolling and click-through</summary>
+<summary>Example: warn at 80% CPU usage and send a critical alert at 95%</summary>
 
-| Before scrolling | At the end |
+1. In **Activity**, set **CPU usage (%)** to `80`. **Cooldown (s)** limits repeat notifications.
+2. Open **Alert rules**, set the critical CPU limit to `95`, and set **Sustain limits (s)** to `10` to ignore shorter spikes.
+3. Check **Notify on recovery** to get a notification when CPU usage drops back below the warning range. Click **OK → Apply**.
+
+| Warning limits | Critical limits and quiet hours |
 | --- | --- |
-| ![Network, CPU, GPU, and temperatures](screenshots/scroll-start.png) | ![Memory, disk, battery, uptime, and scroll indicator](screenshots/scroll-end.png) |
-
-Can’t click or scroll? Right-click the tray icon and turn off **Click-through mode**.
-
-| Off | On |
-| --- | --- |
-| ![Mini dashboard with click-through off](screenshots/tray-menu.png) | ![Mini dashboard with click-through on](screenshots/tray-menu-dark.png) |
+| ![CPU warning at 80% with a 60-second cooldown](screenshots/activity.png) | ![Critical CPU limit of 95% sustained for ten seconds, with quiet hours from 22:00 to 07:00](screenshots/rules-dark.png) |
 
 </details>
 
-<details>
-<summary>Temperatures and AIDA64</summary>
+In **Alert rules**, you can also request a notification if a CPU or GPU temperature sensor stops reporting. Set quiet hours in local time, for example `22:00` to `07:00` to mute notifications overnight. Set both times to the same value to disable quiet hours.
 
-`~54°C` is an estimate. `54°C` is a sensor reading.
+Open **Activity → History and mute** to review the last 100 events this session or mute notifications for 15 minutes, one hour, or until restart. Muting takes effect immediately. TaskbarMonitor still logs events during quiet hours and while muted.
+
+## Setup and troubleshooting
+
+<details>
+<summary>Why does a temperature start with ~? How do I use hardware sensors or AIDA64?</summary>
+
+`~54°C` is an estimate based on load. `54°C` is a sensor reading. Only measured temperatures can trigger temperature alerts.
 
 In **Settings → Temperatures**, enable **Use built-in hardware sensors**. Click **Apply**, **Refresh sensors**, then **Use detected readings**. Windows may request administrator approval for sensor access or the PawnIO driver.
 
@@ -103,15 +131,14 @@ For **AIDA64**, enable shared memory under **Preferences → Hardware Monitoring
 
 | Light | Dark |
 | --- | --- |
-| ![License](screenshots/license.png) | ![License in dark mode](screenshots/license-dark.png) |
 | ![Start with Windows](screenshots/startup.png) | ![Startup in dark mode](screenshots/startup-dark.png) |
 | ![Temperature choices](screenshots/temperature-choice.png) | ![Temperature choices in dark mode](screenshots/temperature-choice-dark.png) |
 | ![Sensor access](screenshots/sensor-access.png) | ![Sensor access in dark mode](screenshots/sensor-access-dark.png) |
-| ![All readings](screenshots/settings.png) | ![Essentials](screenshots/settings-dark.png) |
+| ![Metrics with the standard readings selected](screenshots/settings.png) | ![Essentials with mini graphs and the Unsaved changes label](screenshots/settings-dark.png) |
 | ![Automatic rows](screenshots/position.png) | ![One row](screenshots/position-dark.png) |
 | ![Left taskbar](screenshots/position-left.png) | ![Right taskbar](screenshots/position-right-dark.png) |
 | ![Text settings](screenshots/text.png) | ![Text in dark mode](screenshots/text-dark.png) |
-| ![Follow Windows colors](screenshots/colors.png) | ![Custom palette](screenshots/colors-dark.png) |
+| ![Light monitor palette](screenshots/colors.png) | ![Sakura palette applied to Settings and Dashboard](screenshots/colors-dark.png) |
 | ![System settings](screenshots/system.png) | ![System in dark mode](screenshots/system-dark.png) |
 
 </details>
@@ -119,13 +146,15 @@ For **AIDA64**, enable shared memory under **Preferences → Hardware Monitoring
 <details>
 <summary>Build from source</summary>
 
-Windows, CMake, an x64 C++17 compiler, and .NET Framework 4.7.2 or later.
+Use Windows, CMake, an x64 C++17 compiler, and .NET Framework 4.7.2 or later. The first build downloads and verifies the sensor dependencies.
 
 ```powershell
-cmake -S . -B build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+Run `build\TaskbarMonitor.exe` with a single-configuration generator such as Ninja, or `build\Release\TaskbarMonitor.exe` with Visual Studio.
 
 </details>
 
